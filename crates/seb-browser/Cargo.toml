@@ -1,0 +1,21 @@
+[package]
+name = "seb-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux-native lockdown exam browser built with Rust, GTK3, and WebKitGTK 4.1"
+
+[dependencies]
+seb-config = { path = "../seb-config" }
+seb-security = { path = "../seb-security" }
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+webkit2gtk = { version = "2.0", features = ["v2_32"] }
