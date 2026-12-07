@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=SEB-Linux Kiosk (Wayland)
+Comment=Sesión dedicada en modo kiosco seguro con compositor Wayland cage
+Exec=/usr/local/bin/seb-linux-kiosk
+Type=Application
+DesktopNames=SEB-Kiosk

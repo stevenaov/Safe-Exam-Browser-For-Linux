@@ -1,0 +1,10 @@
+[package]
+name = "seb-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Linux-native exam lockdown checks: VM detection, /proc process monitor, Wayland/display verification, and clipboard clearing"
+
+[dependencies]
+seb-config = { path = "../seb-config" }
+serde.workspace = true

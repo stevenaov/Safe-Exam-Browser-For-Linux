@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=SEB-Linux
+Comment=Navegador de exámenes en modo kiosco nativo para Linux
+Exec=/usr/local/bin/seb-browser %u
+Icon=web-browser
+Terminal=false
+Type=Application
+Categories=Education;Network;WebBrowser;
+MimeType=application/x-seb;x-scheme-handler/seb;x-scheme-handler/sebs;
+StartupNotify=true

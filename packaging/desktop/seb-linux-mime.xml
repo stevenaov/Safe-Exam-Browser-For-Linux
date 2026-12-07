@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-seb">
+    <comment>Safe Exam Browser Configuration File</comment>
+    <comment xml:lang="es">Archivo de configuración de Safe Exam Browser</comment>
+    <glob pattern="*.seb"/>
+    <icon name="web-browser"/>
+  </mime-type>
+</mime-info>
