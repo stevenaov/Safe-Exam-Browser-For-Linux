@@ -1,0 +1,24 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <!-- Configuración Wayland Kiosco multi-app para SEB-Linux.
+       Desactiva TODOS los atajos predeterminados del escritorio (sin lanzador,
+       sin terminal, sin Alt+F4, sin escritorios virtuales ni capturas). -->
+  <core>
+    <decoration>client</decoration>
+    <gap>0</gap>
+  </core>
+
+  <desktops number="1" />
+
+  <keyboard>
+    <!-- Omitir <default /> desactiva todos los atajos predeterminados de escritorio -->
+  </keyboard>
+
+  <windowRules>
+    <!-- La ventana principal de SEB-Linux ocupa toda la pantalla -->
+    <windowRule identifier="seb-browser" matchOnce="false">
+      <action name="Maximize" />
+      <action name="Focus" />
+    </windowRule>
+  </windowRules>
+</labwc_config>

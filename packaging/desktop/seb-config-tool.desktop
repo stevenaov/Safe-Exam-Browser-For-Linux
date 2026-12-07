@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=SEB-Linux Configuration Tool
+Comment=Editor gráfico de archivos de configuración .seb
+Exec=/usr/local/bin/seb-config-tool %f
+Icon=preferences-system
+Terminal=false
+Type=Application
+Categories=Education;Settings;
+MimeType=application/x-seb;
+StartupNotify=true
