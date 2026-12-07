@@ -1,0 +1,7 @@
+/target
+/reference
+Cargo.lock
+*.seb
+*.log
+.DS_Store
+__pycache__/
