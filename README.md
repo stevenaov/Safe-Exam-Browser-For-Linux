@@ -6,7 +6,8 @@ Navegador de exámenes en modo kiosco nativo para **Linux** (**Fedora** y **Ubun
 
 ## Documentación del proyecto
 
-- **[Estado del Proyecto y Pendientes](docs/ESTADO_DEL_PROYECTO.md)** — Qué está implementado en v0.4.0-experimental, qué se probó y la hoja de ruta v0.5.0+.
+- **[Estado del Proyecto y Pendientes](docs/ESTADO_DEL_PROYECTO.md)** — Qué está implementado en v0.4.0-experimental, qué se probó y resumen general.
+- **[Paridad con SEB Oficial y Hoja de Ruta (v0.5.0+)](docs/PARIDAD_Y_ROADMAP_SEB.md)** — Análisis completo frente a SEB Windows (`seb-win-refactoring`) con todo lo que falta implementar por prioridad y versión.
 - **[Arquitectura Técnica](docs/ARQUITECTURA.md)** — Estructura de crates (`seb-config`, `seb-security`, `seb-browser`), controles de sistema Linux, shell SEB y modo kiosco.
 - **[Guía de Instalación y Uso](docs/GUIA_USO_E_INSTALACION.md)** — Paso a paso para instalar en Fedora 45 / Ubuntu, configurar Zoom, usar `--reset` y trabajar con el escritorio web de pruebas en WSL2.
 
