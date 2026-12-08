@@ -287,8 +287,12 @@ pub struct KeyboardLayoutItem {
     pub active: bool,
 }
 
-/// Obtiene las distribuciones de teclado configuradas (X11 `setxkbmap` o respaldo `LANG`).
+/// Consulta sway por IPC en Wayland y `setxkbmap` en una sesión X11.
 pub fn list_keyboard_layouts() -> Vec<KeyboardLayoutItem> {
+    if wayland_session() {
+        return sway_keyboard_layouts().unwrap_or_default();
+    }
+
     if let Ok(out) = Command::new("setxkbmap").arg("-query").output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -343,6 +347,12 @@ pub fn list_keyboard_layouts() -> Vec<KeyboardLayoutItem> {
 }
 
 pub fn detect_current_keyboard_code() -> String {
+    if wayland_session() {
+        return sway_keyboard_layouts()
+            .and_then(|layouts| layouts.into_iter().find(|layout| layout.active))
+            .map(|layout| layout.label)
+            .unwrap_or_else(|| "Teclado".into());
+    }
     if let Ok(out) = Command::new("setxkbmap").arg("-query").output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -367,6 +377,15 @@ pub fn detect_current_keyboard_code() -> String {
 }
 
 pub fn switch_keyboard_layout(code: &str) -> bool {
+    if wayland_session() {
+        if std::env::var_os("SWAYSOCK").is_none() || code.parse::<usize>().is_err() {
+            return false;
+        }
+        return Command::new("swaymsg")
+            .args(["-t", "command", "input", "type:keyboard", "xkb_switch_layout", code])
+            .output()
+            .is_ok_and(|output| output.status.success());
+    }
     Command::new("setxkbmap")
         .arg(code)
         .stdin(Stdio::null())
@@ -375,6 +394,62 @@ pub fn switch_keyboard_layout(code: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+fn wayland_session() -> bool {
+    match std::env::var("XDG_SESSION_TYPE").as_deref() {
+        Ok("x11") => false,
+        Ok("wayland") => true,
+        _ => std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty()),
+    }
+}
+
+fn sway_keyboard_layouts() -> Option<Vec<KeyboardLayoutItem>> {
+    std::env::var_os("SWAYSOCK").filter(|socket| !socket.is_empty())?;
+    let output = Command::new("swaymsg").args(["-r", "-t", "get_inputs"]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_sway_layouts(&output.stdout)
+}
+
+fn parse_sway_layouts(data: &[u8]) -> Option<Vec<KeyboardLayoutItem>> {
+    #[derive(serde::Deserialize)]
+    struct Input {
+        xkb_layout_names: Option<Vec<String>>,
+        xkb_active_layout_index: Option<usize>,
+    }
+
+    let mut keyboards = serde_json::from_slice::<Vec<Input>>(data).ok()?.into_iter()
+        .filter_map(|input| input.xkb_layout_names.zip(input.xkb_active_layout_index));
+    let (layouts, active) = keyboards.next()?;
+    if keyboards.any(|(other_layouts, _)| other_layouts != layouts) {
+        return None;
+    }
+    Some(layouts.into_iter().enumerate().map(|(index, label)| KeyboardLayoutItem {
+        code: index.to_string(),
+        label,
+        active: active == index,
+    }).collect())
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::parse_sway_layouts;
+
+    #[test]
+    fn sway_layouts_use_configured_indices_and_skip_non_keyboards() {
+        let inputs = br#"[
+            {"type":"touchpad"},
+            {"xkb_layout_names":["English (US)","Spanish (Latin American)"],"xkb_active_layout_index":1},
+            {"xkb_layout_names":["English (US)","Spanish (Latin American)"],"xkb_active_layout_index":1}
+        ]"#;
+        let layouts = parse_sway_layouts(inputs).unwrap();
+        assert_eq!(layouts[0].code, "0");
+        assert!(!layouts[0].active);
+        assert_eq!(layouts[1].code, "1");
+        assert!(layouts[1].active);
+    }
 }
 
 fn layout_display_name(code: &str) -> String {

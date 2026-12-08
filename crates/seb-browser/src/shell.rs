@@ -805,7 +805,14 @@ fn show_keyboard_popover(anchor: &gtk::Button, taskbar_btn: Option<gtk::Button>)
     hdr.set_xalign(0.0);
     bx.pack_start(&hdr, false, false, 2);
 
-    for item in list_keyboard_layouts() {
+    let layouts = list_keyboard_layouts();
+    if layouts.is_empty() {
+        let unavailable = gtk::Label::new(Some("La sesión no permite cambiar la distribución desde SEB-Linux."));
+        unavailable.set_xalign(0.0);
+        bx.pack_start(&unavailable, false, false, 0);
+    }
+
+    for item in layouts {
         let txt = if item.active {
             format!("● {}", item.label)
         } else {
@@ -816,10 +823,13 @@ fn show_keyboard_popover(anchor: &gtk::Button, taskbar_btn: Option<gtk::Button>)
         let code = item.code.clone();
         let tb = taskbar_btn.clone();
         let pop_ref = pop.clone();
-        btn.connect_clicked(move |_| {
-            switch_keyboard_layout(&code);
+        btn.connect_clicked(move |button| {
+            if !switch_keyboard_layout(&code) {
+                button.set_label("No se pudo cambiar la distribución");
+                return;
+            }
             if let Some(ref b) = tb {
-                b.set_label(&code.to_ascii_uppercase());
+                b.set_label(&detect_current_keyboard_code());
             }
             pop_ref.popdown();
         });

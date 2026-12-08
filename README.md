@@ -1,6 +1,6 @@
 # SEB-Linux (v0.4.0-experimental)
 
-Navegador de exámenes en modo kiosco nativo para **Linux** (**Fedora** y **Ubuntu/Debian**), escrito en **Rust** con **GTK 3**, **WebKitGTK 4.1** y sesión **Wayland Kiosco (`labwc` / `sway` / `cage`)**, diseñado como un port completo y fiel al comportamiento e interfaz de Safe Exam Browser Desktop.
+Navegador de exámenes en modo kiosco nativo para **Linux** (**Fedora** y **Ubuntu/Debian**), escrito en **Rust** con **GTK 3**, **WebKitGTK 4.1** y sesión **Wayland Kiosco (`labwc` / `sway` / `cage`)**. Implementa flujos de Safe Exam Browser Desktop y usa el cliente oficial de Windows como referencia de compatibilidad.
 
 > **Aviso:** Proyecto independiente y open-source (MPL-2.0) orientado a aprendizaje, laboratorios Linux y pruebas locales.
 
@@ -11,7 +11,7 @@ Navegador de exámenes en modo kiosco nativo para **Linux** (**Fedora** y **Ubun
 - **[Arquitectura Técnica](docs/ARQUITECTURA.md)** — Estructura de crates (`seb-config`, `seb-security`, `seb-browser`), controles de sistema Linux, shell SEB y modo kiosco.
 - **[Guía de Instalación y Uso](docs/GUIA_USO_E_INSTALACION.md)** — Paso a paso para instalar en Fedora 45 / Ubuntu, configurar Zoom, usar `--reset` y trabajar con el escritorio web de pruebas en WSL2.
 
-## Novedades clave en v0.4.0-experimental (Port completo de SEB Desktop)
+## Funciones de la base v0.4.0-experimental
 
 - **Visibilidad estricta gobernada por el `.seb`:** la barra de tareas, el panel lateral **Action Center** (`showSideMenu`), la barra superior del navegador (`enableBrowserWindowToolbar`), el menú de navegador (`Zoom`, `Buscar`, `DevTools`) y el botón de logs (`allowApplicationLog` + `showApplicationLogButton`) muestran **únicamente** lo permitido por el archivo `.seb`, replicando `ShellOperation.cs` y `BrowserWindow.xaml.cs` de SEB Windows.
 - **Shell de escritorio interactivo (`shell.rs`):**

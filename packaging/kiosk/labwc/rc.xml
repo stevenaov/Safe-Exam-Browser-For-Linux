@@ -11,8 +11,20 @@
   <desktops number="1" />
 
   <keyboard>
-    <!-- Omitir <default /> desactiva todos los atajos predeterminados de escritorio -->
+    <!-- labwc instala sus atajos predeterminados cuando la lista queda vacía. -->
+    <keybind key="W-S-F12">
+      <action name="Raise" />
+    </keybind>
   </keyboard>
+
+  <mouse>
+    <context name="Client">
+      <mousebind button="Left" action="Press">
+        <action name="Focus" />
+        <action name="Raise" />
+      </mousebind>
+    </context>
+  </mouse>
 
   <windowRules>
     <!-- La ventana principal de SEB-Linux ocupa toda la pantalla -->

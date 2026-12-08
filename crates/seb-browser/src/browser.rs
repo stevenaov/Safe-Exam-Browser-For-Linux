@@ -1,3 +1,6 @@
+mod downloads;
+mod navigation;
+
 use crate::lockscreen::{show_lock_screen, LockScreenOutcome};
 use crate::log_window::SessionLog;
 use crate::shell::{
@@ -9,7 +12,7 @@ use gtk::gdk;
 use gtk::glib;
 use gtk::prelude::*;
 use seb_config::{
-    BrowserViewMode, BrowserWindowSettings, HookedKeys, PopupPolicy, SebConfig, UrlFilterEngine,
+    BrowserViewMode, BrowserWindowSettings, ConfigurationPurpose, HookedKeys, PopupPolicy, SebConfig, UrlFilterEngine,
     WindowPosition, WindowUrlPolicy,
 };
 use seb_security::{
@@ -17,19 +20,16 @@ use seb_security::{
     scan_prohibited_processes, AlwaysOnGuard, AppLauncher, SecurityReport, SecurityWatcher,
 };
 use std::cell::{Cell, RefCell};
-use std::path::PathBuf;
-use std::process::Command;
 use std::rc::Rc;
 use tracing::{info, warn};
 use url::Url;
 use webkit2gtk::glib::Cast;
 use webkit2gtk::{
-    DownloadExt, FindControllerExt, NavigationPolicyDecision, NavigationPolicyDecisionExt,
+    FindControllerExt, NavigationPolicyDecision, NavigationPolicyDecisionExt,
     NetworkProxyMode, NetworkProxySettings, PermissionRequestExt, PolicyDecisionExt,
-    PolicyDecisionType, ResponsePolicyDecision, ResponsePolicyDecisionExt, SettingsExt,
+    PolicyDecisionType, SettingsExt,
     URIRequestExt, UserMediaPermissionRequest, UserMediaPermissionRequestExt, WebContext,
     WebContextExt, WebInspectorExt, WebView, WebViewExt, WebsiteDataManagerExt,
-    WebsiteDataManagerExtManual, WebsiteDataTypes,
 };
 
 const SEB_DESKTOP_CSS: &str = r#"
@@ -302,6 +302,39 @@ pub fn confirm_start_after_client_config(saved_path: &str) -> Result<bool> {
     Ok(resp == gtk::ResponseType::Yes)
 }
 
+pub fn confirm_downloaded_config(config: &SebConfig) -> Result<bool> {
+    let programs: Vec<_> = config.permitted_processes.iter().filter(|rule| rule.active)
+        .map(|rule| match seb_security::resolve_linux_command(rule) {
+            Some(command) => format!("{} {:?}", command.program, command.args),
+            None => format!("{} {:?} (sin ejecutable disponible)", rule.display_title(), rule.arguments),
+        })
+        .collect();
+    let saves_settings = config.config_purpose == ConfigurationPurpose::ConfigureClient;
+    if programs.is_empty() && !saves_settings {
+        return Ok(true);
+    }
+
+    gtk::init().map_err(|error| anyhow!("No se pudo inicializar GTK3: {error}"))?;
+    let mut message = String::from("Confirma que confías en quien te proporcionó la configuración.");
+    if saves_settings {
+        message.push_str("\n\nEste archivo solicita cambiar la configuración guardada del cliente.");
+    }
+    if !programs.is_empty() {
+        message.push_str("\n\nEl archivo permite ejecutar estos programas en tu equipo:\n");
+        message.push_str(&programs.join("\n"));
+    }
+
+    let dialog = gtk::MessageDialog::new(
+        None::<&gtk::Window>, gtk::DialogFlags::MODAL, gtk::MessageType::Question,
+        gtk::ButtonsType::YesNo, &message,
+    );
+    dialog.set_title("Abrir configuración SEB descargada");
+    dialog.set_default_response(gtk::ResponseType::No);
+    let confirmed = dialog.run() == gtk::ResponseType::Yes;
+    dialog.close();
+    Ok(confirmed)
+}
+
 /// Muestra una ventana gráfica explicando las violaciones de seguridad si se abrió sin terminal.
 pub fn show_startup_security_error(report: &SecurityReport) {
     if gtk::init().is_err() {
@@ -387,6 +420,11 @@ pub fn launch_kiosk_browser(
     dev_mode: bool,
 ) -> Result<()> {
     gtk::init().map_err(|e| anyhow!("No se pudo inicializar GTK3: {e}"))?;
+
+    let web_context = WebContext::new_ephemeral();
+    if config.enable_seb_browser {
+        crate::web_policy::configure_context(&web_context, &config)?;
+    }
 
     let splash = show_splash_screen("Inicializando entorno seguro de examen...");
     let log = SessionLog::new();
@@ -504,7 +542,6 @@ pub fn launch_kiosk_browser(
     let root_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
 
     // Sesión WebKitGTK efímera + Proxy + Corrector ortográfico + Descargas
-    let web_context = WebContext::new_ephemeral();
     web_context.set_spell_checking_enabled(config.allow_spell_check);
     apply_proxy_settings(&web_context, &config, &log);
 
@@ -512,7 +549,7 @@ pub fn launch_kiosk_browser(
     downloads_btn.set_no_show_all(true);
     let download_tracker = DownloadTracker::new(downloads_btn.clone());
 
-    wire_downloads(
+    downloads::wire_downloads(
         &web_context,
         &window,
         &config,
@@ -589,13 +626,22 @@ pub fn launch_kiosk_browser(
             let filter = Rc::clone(&url_filter);
             let alert_lbl = alert_label.clone();
             let cfg_nav = config.clone();
-            let allow_close_nav = Rc::clone(&allow_close);
             let win_nav = window.clone();
             let ctx_nav = web_context.clone();
             let stack_nav = app_stack.clone();
             let reg_nav = win_registry.clone();
             let log_nav = log.clone();
             let start_host = extract_host(&config.start_url);
+            let quit_url = Rc::new(navigation::QuitUrl {
+                config: config.clone(),
+                window: window.clone(),
+                view: webview.clone(),
+                windows: win_registry.clone(),
+                allow_close: Rc::clone(&allow_close),
+                alert: alert_label.clone(),
+                log: log.clone(),
+                resetting: Cell::new(false),
+            });
 
             webview.connect_decide_policy(move |wv, decision, decision_type| match decision_type {
                 PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction => {
@@ -605,38 +651,8 @@ pub fn launch_kiosk_browser(
                                 if let Some(uri) = req.uri() {
                                     let uri_str = uri.as_str();
 
-                                    // 1. Quit URL (salir o reiniciar sesión si `quitURLRestart == true`)
-                                    if let Some(ref q_url) = cfg_nav.quit_url {
-                                        if uri_str == q_url {
-                                            decision.ignore();
-                                            if cfg_nav.reset_on_quit_url {
-                                                log_nav.push(
-                                                    "INFO",
-                                                    "Quit URL con reinicio alcanzada; restableciendo navegador.",
-                                                );
-                                                if let Some(mgr) = ctx_nav.website_data_manager() {
-                                                    mgr.clear(
-                                                        WebsiteDataTypes::ALL,
-                                                        glib::TimeSpan::from_seconds(0),
-                                                        webkit2gtk::gio::Cancellable::NONE,
-                                                        |_| {},
-                                                    );
-                                                }
-                                                wv.load_uri(&cfg_nav.start_url);
-                                                return true;
-                                            }
-                                            let confirmed = if cfg_nav.quit_url_confirm {
-                                                confirm_simple_quit(&win_nav)
-                                            } else {
-                                                true
-                                            };
-                                            if confirmed {
-                                                log_nav.push("INFO", "Quit URL alcanzada; saliendo.");
-                                                allow_close_nav.set(true);
-                                                win_nav.close();
-                                            }
-                                            return true;
-                                        }
+                                    if quit_url.handle(uri_str, decision) {
+                                        return true;
                                     }
 
                                     // 2. Filtro de URL -> renderiza BlockedPage.html fiel a SEB Windows
@@ -705,6 +721,7 @@ pub fn launch_kiosk_browser(
                                                     uri_str,
                                                     dev_mode,
                                                     log_nav.clone(),
+                                                    Rc::clone(&quit_url),
                                                 );
                                                 decision.ignore();
                                                 return true;
@@ -718,31 +735,7 @@ pub fn launch_kiosk_browser(
                     false
                 }
                 PolicyDecisionType::Response => {
-                    if let Ok(resp_dec) = decision.clone().downcast::<ResponsePolicyDecision>() {
-                        if !resp_dec.is_mime_type_supported() {
-                            let is_seb = resp_dec
-                                .request()
-                                .and_then(|r| r.uri())
-                                .map(|u| u.as_str().to_ascii_lowercase().contains(".seb"))
-                                .unwrap_or(false);
-
-                            if is_seb && cfg_nav.allow_config_downloads {
-                                decision.download();
-                                return true;
-                            }
-                            if cfg_nav.allow_downloads {
-                                decision.download();
-                                return true;
-                            }
-                            warn!("Descarga bloqueada por configuración del examen.");
-                            log_nav.push("SECURITY", "Intento de descarga bloqueado.");
-                            alert_lbl.set_text("Descarga bloqueada");
-                            alert_lbl.show();
-                            decision.ignore();
-                            return true;
-                        }
-                    }
-                    false
+                    downloads::handle_response(decision, &cfg_nav, &log_nav, Some(&alert_lbl))
                 }
                 _ => false,
             });
@@ -947,6 +940,7 @@ fn create_configured_webview(
     dev_mode: bool,
 ) -> WebView {
     let webview = WebView::with_context(web_context);
+    crate::web_policy::configure_view(&webview, config);
     if let Some(settings) = WebViewExt::settings(&webview) {
         settings.set_enable_javascript(true);
         settings.set_enable_developer_extras(config.allow_developer_console);
@@ -1020,128 +1014,6 @@ fn wire_media_and_uploads(
             true
         });
     }
-}
-
-fn wire_downloads(
-    web_context: &WebContext,
-    window: &gtk::Window,
-    config: &SebConfig,
-    tracker: &DownloadTracker,
-    alert_label: &gtk::Label,
-    log: SessionLog,
-    dev_mode: bool,
-) {
-    let cfg = config.clone();
-    let win_ref = window.clone();
-    let tracker_ref = tracker.clone();
-    let alert_ref = alert_label.clone();
-
-    web_context.connect_download_started(move |_, download| {
-        let uri_str = download
-            .request()
-            .and_then(|r| r.uri())
-            .map(|u| u.to_string())
-            .unwrap_or_default();
-        let is_seb_file = uri_str.to_ascii_lowercase().contains(".seb");
-
-        if is_seb_file && cfg.allow_config_downloads {
-            let tmp_path = std::env::temp_dir().join("seb-downloaded-config.seb");
-            let dest_uri = format!("file://{}", tmp_path.display());
-            download.set_destination(&dest_uri);
-            log.push("INFO", format!("Descargando archivo de configuración .seb: {uri_str}"));
-
-            let win_done = win_ref.clone();
-            let path_done = tmp_path.clone();
-            download.connect_finished(move |_| {
-                let dlg = gtk::MessageDialog::new(
-                    Some(&win_done),
-                    gtk::DialogFlags::MODAL,
-                    gtk::MessageType::Question,
-                    gtk::ButtonsType::YesNo,
-                    "Se descargó un archivo de configuración .seb.\n¿Deseas abrirlo en SEB-Linux ahora?",
-                );
-                dlg.set_title("Archivo .seb descargado");
-                let resp = dlg.run();
-                dlg.close();
-                if resp == gtk::ResponseType::Yes {
-                    if let Ok(exe) = std::env::current_exe() {
-                        let mut cmd = Command::new(exe);
-                        if dev_mode {
-                            cmd.arg("--dev-mode");
-                        }
-                        cmd.arg(&path_done);
-                        let _ = cmd.spawn();
-                    }
-                }
-            });
-            return;
-        }
-
-        if !cfg.allow_downloads {
-            download.cancel();
-            log.push("SECURITY", format!("Descarga cancelada: {uri_str}"));
-            alert_ref.set_text("Descarga bloqueada");
-            alert_ref.show();
-            return;
-        }
-
-        let filename = uri_str
-            .rsplit('/')
-            .next()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("archivo_descargado")
-            .split('?')
-            .next()
-            .unwrap_or("archivo_descargado")
-            .to_string();
-
-        let target_dir = if cfg.use_temp_down_upload_dir {
-            std::env::temp_dir().join("seb-linux-downloads")
-        } else {
-            PathBuf::from(&cfg.download_directory)
-        };
-        let _ = std::fs::create_dir_all(&target_dir);
-
-        let dest_path = if cfg.allow_custom_down_upload_location {
-            let chooser = gtk::FileChooserDialog::with_buttons(
-                Some("Guardar descarga"),
-                Some(&win_ref),
-                gtk::FileChooserAction::Save,
-                &[
-                    ("Cancelar", gtk::ResponseType::Cancel),
-                    ("Guardar", gtk::ResponseType::Accept),
-                ],
-            );
-            chooser.set_current_name(&filename);
-            let _ = chooser.set_current_folder(&target_dir);
-            let res = chooser.run();
-            let chosen = chooser.filename();
-            chooser.close();
-            if res != gtk::ResponseType::Accept {
-                download.cancel();
-                return;
-            }
-            chosen.unwrap_or_else(|| target_dir.join(&filename))
-        } else {
-            target_dir.join(&filename)
-        };
-
-        let dest_uri = format!("file://{}", dest_path.display());
-        download.set_destination(&dest_uri);
-        log.push("INFO", format!("Descargando {} -> {}", filename, dest_path.display()));
-
-        let trk = tracker_ref.clone();
-        let fname = filename.clone();
-        download.connect_finished(move |_| {
-            trk.record(format!("✓ {fname}"));
-        });
-
-        let trk_err = tracker_ref.clone();
-        let fname_err = filename;
-        download.connect_failed(move |_, err| {
-            trk_err.record(format!("✗ {fname_err} ({err})"));
-        });
-    });
 }
 
 fn wire_url_and_title_policy(
@@ -1251,6 +1123,7 @@ fn spawn_secondary_browser_window(
     uri: &str,
     dev_mode: bool,
     log: SessionLog,
+    quit_url: Rc<navigation::QuitUrl>,
 ) {
     let add_cfg = &config.additional_window;
     let win = gtk::Window::new(gtk::WindowType::Toplevel);
@@ -1321,7 +1194,11 @@ fn spawn_secondary_browser_window(
         let f = Rc::clone(&url_filter);
         let l = log.clone();
         let show_err_url = add_cfg.url_policy.can_show_on_error();
+        let config = config.clone();
         wv.connect_decide_policy(move |view, decision, dt| {
+            if dt == PolicyDecisionType::Response {
+                return downloads::handle_response(decision, &config, &l, None);
+            }
             if dt == PolicyDecisionType::NavigationAction
                 || dt == PolicyDecisionType::NewWindowAction
             {
@@ -1329,6 +1206,9 @@ fn spawn_secondary_browser_window(
                     if let Some(act) = nav.navigation_action() {
                         if let Some(req) = act.request() {
                             if let Some(u) = req.uri() {
+                                if quit_url.handle(u.as_str(), decision) {
+                                    return true;
+                                }
                                 if !f.is_allowed(u.as_str()) {
                                     l.push(
                                         "FILTER",

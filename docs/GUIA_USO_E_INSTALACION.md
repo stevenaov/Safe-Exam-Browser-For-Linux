@@ -44,16 +44,33 @@ chmod +x packaging/install-ubuntu.sh
 - Haz **doble clic** en cualquier archivo `.seb` desde tu gestor de archivos (GNOME Files / Thunar / Dolphin).
 - Si el archivo tiene propósito **`Configure Client` (`sebConfigPurpose = 1`)**, SEB-Linux lo guarda permanentemente en `~/.config/seb-linux/SebClientSettings.seb` y te pregunta si deseas iniciar de inmediato.
 - A partir de ese momento, cada vez que abras **SEB-Linux** desde tu menú de aplicaciones, cargará esa configuración guardada.
+- Para enlaces directos del campus, abre `seb://` o `sebs://` con SEB-Linux. Si el portal muestra una pantalla de inicio de sesión, entra al campus y descarga el `.seb` desde allí.
 
 ### Usar el Modo Kiosco Real (Wayland)
 Para el máximo aislamiento en Fedora/Ubuntu:
 1. Cierra tu sesión de escritorio normal (GNOME/KDE).
 2. En la pantalla de login (GDM/SDDM), haz clic en el ícono de engranaje y elige **`SEB-Linux Kiosk (Wayland)`**.
-3. Inicia sesión: arrancará directamente SEB-Linux dentro de `labwc` sin escritorio, sin atajos de escape y permitiendo abrir las apps autorizadas desde la barra inferior. Al salir de SEB, regresarás automáticamente a la pantalla de login.
+3. Inicia sesión. SEB-Linux arrancará en `labwc` con los atajos del escritorio desactivados y las aplicaciones autorizadas disponibles desde la barra inferior. Al salir de SEB regresarás a la pantalla de login.
+
+Usa labwc o Sway para exámenes con aplicaciones externas. Cage es el respaldo para exámenes web de una sola aplicación. Si WebKitGTK muestra una pantalla en blanco en la sesión Wayland, el lanzador admite `SEB_DISABLE_DMABUF=1` como opción de diagnóstico.
 
 ### Abrir la herramienta de ajustes (`SEB-Linux Configuration Tool`)
 - Búscala en el menú de aplicaciones como **`SEB-Linux Configuration Tool`** o ejecuta `seb-config-tool` en terminal.
 - Si el cliente tiene una configuración protegida con contraseña de administrador (`hashedAdminPassword`), te pedirá la contraseña antes de mostrar los ajustes.
+
+### Configuraciones cifradas con certificado
+
+Al abrir un `.seb` con cifrado por certificado, el navegador y el editor solicitan la identidad PKCS#12 (`.p12` o `.pfx`) que contiene la clave privada RSA del destinatario. Para cifrar desde el editor, elige un certificado público RSA en la ventana **Guardar archivo .seb**. El editor usa el formato híbrido `phsk`.
+
+```bash
+# Inspección sin abrir la sesión del examen
+seb-browser --inspect-config examen.seb --certificate-identity identidad.p12
+
+# Crear una copia cifrada sin alterar el archivo de entrada
+seb-browser --encrypt-config examen.seb --encrypt-with-certificate destinatario.pem --output protegido.seb
+```
+
+Para automatizar la lectura de una identidad protegida, `--identity-password-file` acepta un archivo con su contraseña. `--legacy-certificate` selecciona el formato histórico `pkhs` al crear una copia cifrada.
 
 ### Controles de la barra inferior y Action Center
 - La barra inferior muestra **únicamente** los botones permitidos en el archivo `.seb` (Audio, Wi-Fi, Teclado, Reloj, Log, Aplicaciones permitidas y Salir).
@@ -98,6 +115,18 @@ wsl -d FedoraLinux-45 -u root -- bash /mnt/c/<ruta-al-proyecto>/seb-linux/test-l
 Luego abre en **Google Chrome**:
 - `http://localhost:6080/vnc.html?autoconnect=1&resize=scale`
 
+En el escritorio de pruebas puedes abrir el navegador con `seb-browser --dev-mode seb://127.0.0.1:8765/session`. El portal sirve una configuración sintética y muestra si el hash de la cabecera coincide con el de la API JavaScript y si se bloqueó el subrecurso de prueba. La contraseña de salida es `salir123`.
+
+### Abrir GNOME en Chrome
+
+En Fedora WSL2, con GNOME Shell, Mutter Devkit, Weston, PipeWire, WirePlumber, TigerVNC y noVNC instalados, inicia la sesión local con el usuario que usas en Fedora:
+
+```powershell
+wsl -d FedoraLinux-45 -u root -- env SEB_WSL_USER=steve bash /mnt/c/<ruta-al-proyecto>/seb-linux/test-lab/start-fedora-gnome-web-desktop.sh
+```
+
+Abre [GNOME en Chrome](http://127.0.0.1:6081/vnc.html?autoconnect=1&resize=scale&reconnect=1). Desde la búsqueda de aplicaciones de GNOME puedes acceder a SEB-Linux y Configuration Tool. El servicio arranca con la distribución Fedora y repone la sesión y su vídeo si GNOME se cierra. El escritorio XFCE sigue disponible en el puerto `6080`.
+
 ### Apagar completamente Fedora 45 en WSL2 (libera toda la RAM y cierra todo)
 ```powershell
 wsl --terminate FedoraLinux-45
@@ -107,3 +136,14 @@ wsl --terminate FedoraLinux-45
 ```powershell
 wsl -d FedoraLinux-45 -u root -- bash /mnt/c/<ruta-al-proyecto>/seb-linux/test-lab/install-wsl-apps.sh
 ```
+
+### Probar la integración con un LMS local
+
+En una sesión gráfica Linux, desde la raíz del proyecto:
+
+```bash
+cargo build --workspace
+python3 test-lab/smoke_browser.py target/debug/seb-browser --https
+```
+
+La prueba usa configuraciones sintéticas y puertos locales. `--https` añade la verificación de un certificado local con `openssl`.

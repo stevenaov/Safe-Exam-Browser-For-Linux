@@ -8,3 +8,4 @@ description = "Linux-native exam lockdown checks: VM detection, /proc process mo
 [dependencies]
 seb-config = { path = "../seb-config" }
 serde.workspace = true
+serde_json.workspace = true

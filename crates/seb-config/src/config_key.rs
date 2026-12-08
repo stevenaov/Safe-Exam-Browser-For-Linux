@@ -4,10 +4,10 @@ use sha2::{Digest, Sha256};
 /// Calcula el Config Key (SHA-256 hex en minúsculas) según la especificación abierta de SEB:
 /// 1. Se omite la clave raíz `originatorVersion`.
 /// 2. Se ordenan las claves de cada diccionario alfabéticamente (insensible a mayúsculas).
-/// 3. Se serializa a JSON compacto sin espacios y se calcula SHA-256.
+/// 3. Se serializa a SEB-JSON, que conserva las cadenas sin escape, y se calcula SHA-256.
 pub fn compute_config_key(root: &Dictionary) -> String {
     let mut filtered = root.clone();
-    filtered.remove("originatorVersion");
+    filtered.retain(|key, _| !key.eq_ignore_ascii_case("originatorVersion"));
     let canonical = serialize_dict_canonical(&filtered);
     let mut hasher = Sha256::new();
     hasher.update(canonical.as_bytes());
@@ -36,7 +36,7 @@ fn serialize_dict_canonical(dict: &Dictionary) -> String {
         if idx > 0 {
             out.push(',');
         }
-        out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+        out.push_str(&quote_seb_string(k));
         out.push(':');
         out.push_str(&serialize_value_canonical(v));
     }
@@ -51,9 +51,6 @@ fn serialize_value_canonical(val: &Value) -> String {
             let mut out = String::from("[");
             let mut first = true;
             for item in arr {
-                if is_empty_dict(item) {
-                    continue;
-                }
                 if !first {
                     out.push(',');
                 }
@@ -80,7 +77,7 @@ fn serialize_value_canonical(val: &Value) -> String {
                 r.to_string()
             }
         }
-        Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()),
+        Value::String(s) => quote_seb_string(s),
         Value::Data(bytes) => {
             let encoded = base64_encode(bytes);
             serde_json::to_string(&encoded).unwrap_or_else(|_| "\"\"".to_string())
@@ -89,6 +86,10 @@ fn serialize_value_canonical(val: &Value) -> String {
         Value::Uid(u) => u.get().to_string(),
         _ => "null".to_string(),
     }
+}
+
+fn quote_seb_string(value: &str) -> String {
+    format!("\"{value}\"")
 }
 
 fn is_empty_dict(v: &Value) -> bool {
@@ -144,5 +145,17 @@ mod tests {
             compute_config_key_hash("http://127.0.0.1:8765/exam#q1", key),
             compute_config_key_hash("http://127.0.0.1:8765/exam", key)
         );
+    }
+
+    #[test]
+    fn config_key_preserves_backslashes_in_url_rules() {
+        let mut rule = Dictionary::new();
+        rule.insert("expression".into(), Value::String(r"example\.org".into()));
+        let mut config = Dictionary::new();
+        config.insert("startURL".into(), Value::String("https://example.org".into()));
+        config.insert("URLFilterRules".into(), Value::Array(vec![Value::Dictionary(rule)]));
+
+        let canonical = br#"{"startURL":"https://example.org","URLFilterRules":[{"expression":"example\.org"}]}"#;
+        assert_eq!(compute_config_key(&config), hex::encode(Sha256::digest(canonical)));
     }
 }

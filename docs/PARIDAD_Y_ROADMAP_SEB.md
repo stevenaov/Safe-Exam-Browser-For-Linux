@@ -4,15 +4,17 @@ Este documento detalla de forma estructurada todo lo que le falta a **SEB-Linux 
 
 ---
 
-## Resumen rápido de dónde estamos (v0.4.0-experimental)
+## Resumen de la compilación de desarrollo
 
-Ya está implementado y probado:
-- Lectura/escritura y cifrado/descifrado de archivos `.seb` (`plnd`, `pswd`, `pwcc`, `gzip`).
+Funciones implementadas:
+- Lectura y escritura de archivos `.seb` (`plnd`, `pswd`, `pwcc`, `gzip`, `pkhs` y `phsk`).
 - Persistencia del cliente (`SebClientSettings.seb`), protección con contraseña de administrador y utilitario de restablecimiento (`--reset`).
 - Navegador kiosco en Rust (`GTK 3` + `WebKitGTK 4.1`) con sesión efímera, barra de tareas, Action Center deslizante y barra superior del navegador estrictamente gobernadas por el archivo `.seb`.
-- Controles nativos de Linux: audio (`wpctl`/`pactl`), Wi-Fi (`nmcli`), idioma de teclado (`setxkbmap`), batería (`/sys/class/power_supply`) y prevención de suspensión (`systemd-inhibit`).
-- Auditoría de seguridad base: detección de máquina virtual, conteo y tipo de pantallas (interna vs externa), monitoreo de procesos prohibidos, lanzamiento de aplicaciones permitidas (con mapeo Windows → Linux/Flatpak) y gestión de portapapeles.
-- Herramienta gráfica completa de configuración (`seb-config-tool`, 10 pestañas) y perfil de sesión Wayland Kiosco (`labwc` / `sway` / `cage`).
+- Controles nativos de Linux para audio, Wi-Fi, teclado en X11 y Sway, batería e inhibición de suspensión.
+- Auditoría de seguridad base, monitoreo de procesos, lanzamiento de aplicaciones permitidas y bloqueo o limpieza del portapapeles según la política. El portapapeles aislado sigue pendiente.
+- Herramienta gráfica de configuración de 10 pestañas y perfiles de sesión Wayland para labwc, Sway y Cage.
+
+Las pruebas y el alcance de la instalación local se registran en [Estado del proyecto](ESTADO_DEL_PROYECTO.md).
 
 ---
 
@@ -22,41 +24,37 @@ Funciones que muchos campus virtuales (Moodle, OpenOLAT, Inspera, ILIAS, Canvas)
 
 ### 1.1. Cabeceras HTTP de verificación y API JavaScript (`window.SafeExamBrowser`)
 - **Referencia oficial:** `SafeExamBrowser.Browser/Handlers/ResourceHandler.cs`, `RenderProcessMessageHandler.cs`, `Content/Api.js`, `SafeExamBrowser.Configuration/Cryptography/KeyGenerator.cs`.
-- **Estado actual:** `crates/seb-config/src/config_key.rs` ya calcula el `ConfigKey` canónico (SHA-256), pero todavía no se inyecta en las peticiones HTTP ni en JavaScript.
-- **Qué falta implementar:**
-  1. Inyectar en cada petición del marco principal (y del mismo host) las cabeceras:
-     - `X-SafeExamBrowser-ConfigKeyHash = SHA256(url_sin_fragmento + configurationKey)` cuando `sendBrowserExamKey` / `examSessionClearCookiesOnStart` / `sendConfigurationKey` esté activo.
-     - `X-SafeExamBrowser-RequestHash = SHA256(url_sin_fragmento + browserExamKey)` cuando `browserExamKey` esté habilitado (soportando `customBrowserExamKey`).
-  2. Exponer la API JavaScript `window.SafeExamBrowser.security` (`configKey`, `browserExamKey`, `appVersion`, `updateKeys(callback)`).
-  3. **Estrategia técnica en Linux (WebKitGTK 4.1):** implementar una `WebKitWebExtension` en C/Rust o un proxy HTTP/HTTPS local transparente para añadir las cabeceras a nivel de red, más `UserContentManager` (`UserScript`) para inyectar `Api.js` al inicio del documento.
+- **Implementado en desarrollo:** la extensión Rust `seb-web-extension` conecta `send-request` en WebKitGTK 4.1. Envía `X-SafeExamBrowser-ConfigKeyHash` cuando `sendBrowserExamKey` está activo y la petición pertenece al origen de `startURL`. El documento principal de ese origen recibe `window.SafeExamBrowser.version`, `security.configKey` y `security.updateKeys(callback)`. `examSessionClearCookiesOnStart` corresponde a la gestión de cookies y se maneja por separado.
+- **Pendiente:** verificar una matriz de `.seb` oficiales y LMS. `X-SafeExamBrowser-RequestHash`, Browser Exam Key y las funciones de integridad quedan en el alcance de una integración explícita que acepte la identidad de SEB-Linux.
 
 ### 1.2. Descarga directa de configuraciones mediante enlaces `seb://` y `sebs://`
 - **Referencia oficial:** `SafeExamBrowser.Configuration/DataResources/NetworkResourceLoader.cs`, `ResourceHandler.cs` (`ReplaceSebScheme`).
-- **Estado actual:** El protocolo `seb://` y `sebs://` está registrado en `.desktop` y reconocido en CLI, pero solo se abren archivos locales o ya descargados.
-- **Qué falta implementar:**
-  - Convertir `seb://` → `http://` y `sebs://` → `https://`.
-  - Descargar el archivo `.seb` remoto (soportando cookies/sesión o autenticación HTTP si el campus la requiere), validar el contenido y lanzar o reconfigurar la sesión automáticamente.
+- **Implementado en desarrollo:** se descarga y valida la configuración remota con HTTP/HTTPS, TLS del sistema, tiempos límite, redirecciones y límite de tamaño. Los enlaces `sebs://` mantienen HTTPS durante las redirecciones. Se aplican las protecciones de la configuración local si el archivo solicita `Configure Client`.
+- **Pendiente:** autenticación interactiva HTTP/portal y continuación de la descarga con esa sesión.
 
 ### 1.3. Filtro de contenido embebido (`URLFilterEnableContentFilter`)
 - **Referencia oficial:** `SafeExamBrowser.Browser/Handlers/ResourceHandler.cs`, `Content/BlockedContent.html`, `Filters/RequestFilter.cs`.
-- **Estado actual:** Se filtran navegaciones de página principal y ventanas emergentes (popups), mostrando `BlockedPage.html`.
-- **Qué falta implementar:**
-  - Interceptar también sub-recursos (iframes, scripts, hojas de estilo, imágenes, peticiones XHR/fetch) cuando `URLFilterEnableContentFilter = true`.
-  - Responder con `BlockedContent.html` o cancelar el recurso según la regla aplicable.
+- **Implementado en desarrollo:** se mantienen las reglas de navegación y, al activar `URLFilterEnable` y `URLFilterEnableContentFilter`, la extensión cancela las peticiones de recursos bloqueadas antes de que salgan a la red. Se validó una petición `fetch` directa y otra redirigida.
+- **Pendiente:** ampliar la matriz de recursos y motores PDF y verificar la cobertura de peticiones sin documento principal.
 
 ### 1.4. Scripts de endurecimiento dentro de la página web
 - **Referencia oficial:** `SafeExamBrowser.Browser/Handlers/RenderProcessMessageHandler.cs`, `Content/Clipboard.js`, `Content/PageZoom.js`, `ResourceHandler.cs` (PDF).
+- **Implementado en desarrollo:** `allowPrint = false` bloquea el atajo y el evento de impresión de WebKitGTK.
 - **Qué falta implementar:**
-  - **Bloqueo de impresión (`allowPrint = false`):** sobreescribir `window.print` y bloquear `Ctrl+P` en el motor web.
   - **Bloqueo de zoom táctil/JS (`allowPageZoom = false`):** inyectar `PageZoom.js` para evitar gestos de pellizco o zoom por rueda/script.
   - **Portapapeles virtual aislado (`Clipboard.js`):** permitir copiar/pegar solo dentro del propio navegador sin pasar por el portapapeles del sistema operativo cuando la política es *Isolated*.
   - **Visor PDF seguro:** ocultar la barra de herramientas de descarga/impresión (`#toolbar=0`) cuando se abre un PDF incrustado y las descargas/impresión están deshabilitadas.
 
 ### 1.5. Cifrado `.seb` mediante certificados digitales X.509
 - **Referencia oficial:** `SafeExamBrowser.Configuration/Cryptography/PublicKeyEncryption.cs`, `PublicKeySymmetricEncryption.cs`, `CertificateStore.cs`.
-- **Estado actual:** Se soportan `plnd`, `pswd`, `pwcc` y `gzip`.
-- **Qué falta implementar:**
-  - Descifrado y cifrado de prefijos `pkph` (cifrado con llave pública/certificado) y `phsk` (cifrado híbrido con certificado + llave simétrica), leyendo certificados instalados en el almacén del usuario/sistema Linux (`~/.config/seb-linux/certs/` o PKCS#12 / sistema).
+- **Implementado en desarrollo:** importación de identidades PKCS#12 RSA para leer `pkhs` y `phsk` en el navegador y el editor, exportación híbrida desde el editor y exportación de ambos formatos desde la CLI.
+- **Pendiente:** integración con almacenes de identidades del usuario y pruebas adicionales con archivos exportados por Windows.
+
+### 1.6. Fidelidad de las configuraciones al editarlas
+
+- Elaborar una matriz por ajuste que indique si se lee, se aplica y se ha probado en Linux.
+- Conservar al guardar las opciones que el editor todavía no maneja. Hoy el editor recompone el plist a partir de los campos del modelo, por lo que una edición puede perder claves ajenas a ese modelo.
+- Mostrar qué restricciones obligatorias del examen carecen de soporte antes de iniciar la sesión.
 
 ---
 
@@ -139,15 +137,11 @@ Funciones presentes en SEB Windows utilizadas por universidades con infraestruct
 
 ## 4. Límite arquitectónico frente al SEB oficial (Transparencia)
 
-### Módulo de Integridad oficial y SEB Verificator (`SafeExamBrowser.Integrity`)
-- **Referencia oficial:** `SafeExamBrowser.Integrity/IntegrityModule.cs`, `Verificator.cs`, `Windows/VerificatorOverlay.xaml`.
-- **Por qué no puede ser 100% idéntico de forma independiente:**
-  - Las versiones oficiales de Windows y macOS incorporan un módulo de integridad de código cerrado firmado criptográficamente por **ETH Zürich / SEB Alliance**.
-  - Ese módulo genera la **App Signature Key (ASK)**, el **Browser Exam Key (BEK)** oficial vinculado a la firma del binario y los códigos QR dinámicos del **SEB Verificator**.
-  - Un cliente comunitario de Linux **no puede ni debe** falsificar esa firma privada.
-- **Cómo convive SEB-Linux con esto:**
-  - Funciona de forma legítima y completa con exámenes que validan mediante **Config Key**, reglas estándar de Moodle/LMS, o instituciones que admitan la firma/clave propia de SEB-Linux.
-  - Si en el futuro el proyecto se integra con la comunidad oficial o instituciones Linux, la arquitectura de claves ya está preparada para enchufar un módulo de firma propio.
+### Validación del cliente e integridad
+
+Config Key identifica los ajustes del examen. Browser Exam Key (BEK) incorpora también la identidad de la aplicación y cambia con la versión del cliente. Los exámenes configurados para aceptar exclusivamente un BEK oficial requieren un cliente admitido por la institución. La aprobación de una identidad de SEB-Linux depende de la integración y de las políticas del LMS. [Integración oficial de SEB](https://safeexambrowser.org/developer/seb-integration.html)
+
+SEB-Linux implementa Config Key y lo ha probado en el laboratorio. Queda verificar su aceptación en una instancia Moodle de pruebas con configuraciones producidas por el editor oficial. App Signature Key y SEB Verificator permanecen pendientes.
 
 ---
 
@@ -155,7 +149,7 @@ Funciones presentes en SEB Windows utilizadas por universidades con infraestruct
 
 | Versión objetivo | Foco principal | Entregables clave |
 |---|---|---|
-| **v0.5.0** | Compatibilidad total con Moodle/LMS | Cabeceras `ConfigKeyHash` / `RequestHash`, API JS `window.SafeExamBrowser`, descarga directa `seb://` / `sebs://`, bloqueo de impresión/PDF y filtro de contenido embebido. |
+| **v0.5.0** | Compatibilidad LMS mediante Config Key | Config Key HTTP/JavaScript, descarga directa `seb://` / `sebs://`, bloqueo de impresión y filtro de subrecursos. Quedan autenticación interactiva, PDF y validación con Moodle de pruebas. |
 | **v0.6.0** | Endurecimiento Linux real | Detector de escritorio remoto y suspensión, servicio `systemd` de bloqueo + auto-restauración, gestión de ventanas de apps permitidas (Zoom) y `Taskview` interno. |
-| **v0.7.0** | Cifrado completo y empaquetado | Certificados X.509 (`pkph`/`phsk`), traducciones i18n, diálogos de credenciales/archivos restringidos, paquetes `.rpm` y `.deb` + CI en GitHub Actions. |
+| **v0.7.0** | Identidades y empaquetado | Almacén de certificados, traducciones i18n, diálogos de credenciales/archivos restringidos, paquetes `.rpm` y `.deb` + CI en GitHub Actions. |
 | **v0.8.0+** | Ecosistema SEB Server & Proctoring | Cliente completo de `SEB Server` (OAuth2, *Raise Hand*, bloqueo remoto), `Screen Proctoring` y modo táctil/tablet. |

@@ -1,9 +1,10 @@
+use crate::{client_settings, config_source::load_local};
 use anyhow::{anyhow, Result};
 use gtk::prelude::*;
 use seb_config::{
-    load_seb_file, save_seb_file, sha256_hex, AudioConfig, BrowserViewMode, BrowserWindowSettings,
-    ConfigurationPurpose, CryptoError, FilterAction, HookedKeys, PopupPolicy, ProcessRule,
-    ProxyConfig, SebConfig, SebConfigError, UrlFilterRule, WindowPosition, WindowUrlPolicy,
+    encode_config, encode_config_for_certificate, save_seb_file, sha256_hex, AudioConfig, BrowserViewMode, BrowserWindowSettings,
+    ConfigurationPurpose, FilterAction, HookedKeys, PopupPolicy, ProcessRule,
+    ProxyConfig, SebConfig, UrlFilterRule, WindowPosition, WindowUrlPolicy,
 };
 use seb_security::SecurityReport;
 use std::cell::RefCell;
@@ -583,8 +584,8 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
     gtk::init().map_err(|e| anyhow!("No se pudo inicializar GTK3: {e}"))?;
 
     let initial_cfg = match &initial_file {
-        Some(path) => load_with_gui_prompt(path).unwrap_or_else(|_| default_demo_config()),
-        None => load_client_default_or_demo(),
+        Some(path) => load_local(path, None)?.0,
+        None => client_settings::load(None)?.unwrap_or_else(default_demo_config),
     };
 
     if !authenticate_admin_for_config_tool(&initial_cfg)? {
@@ -669,7 +670,7 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
     config_key.set_editable(false);
     let client_path_lbl = gtk::Label::new(Some(&format!(
         "Configuración local del cliente: {}",
-        client_settings_path().display()
+        client_settings::path().display()
     )));
     client_path_lbl.set_xalign(0.0);
     let reset_client_btn = gtk::Button::with_label("Restablecer configuración local del cliente (Reset)");
@@ -895,7 +896,7 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
 
     // ==================== 6. EXAMEN ====================
     let exam_grid = make_grid();
-    let send_ck = gtk::CheckButton::with_label("Habilitar Config Key / Browser Exam Key (sendBrowserExamKey)");
+    let send_ck = gtk::CheckButton::with_label("Enviar Config Key (sendBrowserExamKey)");
     let start_url_query = gtk::CheckButton::with_label("Conservar parámetros query en Start URL (startURLAppendQueryParameter)");
     let restart_use_start = gtk::CheckButton::with_label("Botón Inicio vuelve a Start URL (restartExamUseStartURL)");
     let restart_url = gtk::Entry::new();
@@ -1291,9 +1292,9 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
             let resp = dlg.run();
             dlg.close();
             if resp == gtk::ResponseType::Yes {
-                let path = client_settings_path();
-                if path.exists() {
-                    let _ = std::fs::remove_file(&path);
+                if let Err(error) = client_settings::reset() {
+                    show_error(&win, &format!("No se pudo restablecer: {error:#}"));
+                    return;
                 }
                 let demo = default_demo_config();
                 w.populate(&demo);
@@ -1329,8 +1330,8 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
             if chooser.run() == gtk::ResponseType::Accept {
                 if let Some(path) = chooser.filename() {
                     chooser.close();
-                    match load_with_gui_prompt(&path) {
-                        Ok(cfg) => {
+                    match load_local(&path, None) {
+                        Ok((cfg, _)) => {
                             if authenticate_admin_for_config_tool(&cfg).unwrap_or(false) {
                                 w.populate(&cfg);
                                 *st.borrow_mut() = cfg;
@@ -1369,6 +1370,18 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
                 ],
             );
             chooser.set_do_overwrite_confirmation(true);
+            let certificate = gtk::FileChooserButton::new("Certificado X.509 (opcional)", gtk::FileChooserAction::Open);
+            let certificate_filter = gtk::FileFilter::new();
+            certificate_filter.set_name(Some("Certificado público RSA (.cer, .crt, .pem o .der)"));
+            for pattern in ["*.cer", "*.crt", "*.pem", "*.der"] {
+                certificate_filter.add_pattern(pattern);
+            }
+            certificate.add_filter(certificate_filter);
+            let certificate_row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+            certificate_row.pack_start(&gtk::Label::new(Some("Cifrar con certificado")), false, false, 0);
+            certificate_row.pack_start(&certificate, true, true, 0);
+            certificate_row.show_all();
+            chooser.set_extra_widget(&certificate_row);
             if let Some(ref existing) = *cur_path.borrow() {
                 chooser.set_filename(existing);
             } else {
@@ -1377,10 +1390,26 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
 
             if chooser.run() == gtk::ResponseType::Accept {
                 if let Some(path) = chooser.filename() {
+                    let certificate_path = certificate.filename();
                     chooser.close();
                     let pwd = w.file_pwd.text().to_string();
                     let pwd_opt = if pwd.is_empty() { None } else { Some(pwd.as_str()) };
-                    match save_seb_file(&path, &cfg, pwd_opt) {
+                    let save = || -> Result<String> {
+                        if let Some(certificate_path) = certificate_path {
+                            use std::io::Write;
+                            let certificate = std::fs::read(certificate_path)?;
+                            let (encrypted, key) = encode_config_for_certificate(&cfg, &certificate, pwd_opt)?;
+                            let parent = path.parent().ok_or_else(|| anyhow!("ruta de salida inválida"))?;
+                            let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+                            staged.write_all(&encrypted)?;
+                            staged.as_file().sync_all()?;
+                            staged.persist(&path)?;
+                            Ok(key)
+                        } else {
+                            Ok(save_seb_file(&path, &cfg, pwd_opt)?)
+                        }
+                    };
+                    match save() {
                         Ok(ck) => {
                             w.config_key.set_text(&ck);
                             status.set_text(&format!("Guardado: {}", path.display()));
@@ -1404,14 +1433,15 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
         save_default_btn.connect_clicked(move |_| {
             let cfg = w.collect(&st.borrow());
             *st.borrow_mut() = cfg.clone();
-            let path = client_settings_path();
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match save_seb_file(&path, &cfg, None) {
+            let save = || -> Result<String> {
+                let (bytes, config_key) = encode_config(&cfg, None)?;
+                client_settings::replace(&bytes)?;
+                Ok(config_key)
+            };
+            match save() {
                 Ok(ck) => {
                     w.config_key.set_text(&ck);
-                    status.set_text(&format!("Defecto guardado: {}", path.display()));
+                    status.set_text(&format!("Defecto guardado: {}", client_settings::path().display()));
                 }
                 Err(err) => show_error(&win, &format!("No se pudo guardar: {err}")),
             }
@@ -1427,7 +1457,14 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
         test_run_btn.connect_clicked(move |_| {
             let cfg = w.collect(&st.borrow());
             *st.borrow_mut() = cfg.clone();
-            let tmp_path = PathBuf::from("/tmp/seb-linux-preview.seb");
+            let temp = match tempfile::tempdir() {
+                Ok(temp) => temp,
+                Err(error) => {
+                    show_error(&win, &format!("Error preparando prueba: {error}"));
+                    return;
+                }
+            };
+            let tmp_path = temp.path().join("preview.seb");
             if let Err(err) = save_seb_file(&tmp_path, &cfg, None) {
                 show_error(&win, &format!("Error preparando prueba: {err}"));
                 return;
@@ -1439,10 +1476,17 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
                 .unwrap_or_else(|| PathBuf::from("seb-browser"));
 
             match Command::new(&browser_bin)
-                .args([tmp_path.to_string_lossy().as_ref(), "--dev-mode"])
+                .arg("--dev-mode")
+                .arg(&tmp_path)
                 .spawn()
             {
-                Ok(_) => status.set_text("SEB-Linux abierto en modo prueba"),
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                        drop(temp);
+                    });
+                    status.set_text("SEB-Linux abierto en modo prueba");
+                }
                 Err(err) => show_error(&win, &format!("No se pudo lanzar seb-browser: {err}")),
             }
         });
@@ -1488,14 +1532,6 @@ pub fn launch_config_tool(initial_file: Option<PathBuf>) -> Result<()> {
     window.show_all();
     gtk::main();
     Ok(())
-}
-
-pub fn client_settings_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home)
-        .join(".config")
-        .join("seb-linux")
-        .join("SebClientSettings.seb")
 }
 
 fn combo_i64(combo: &gtk::ComboBoxText, default: i64) -> i64 {
@@ -1552,34 +1588,6 @@ fn authenticate_admin_for_config_tool(cfg: &SebConfig) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-fn load_client_default_or_demo() -> SebConfig {
-    let path = client_settings_path();
-    if path.exists() {
-        if let Ok(cfg) = load_seb_file(&path, None) {
-            return cfg;
-        }
-    }
-    default_demo_config()
-}
-
-fn load_with_gui_prompt(path: &PathBuf) -> Result<SebConfig> {
-    match load_seb_file(path, None) {
-        Ok(cfg) => Ok(cfg),
-        Err(SebConfigError::Crypto(CryptoError::PasswordRequired)) => {
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("archivo.seb");
-            if let Some(pwd) = crate::browser::prompt_seb_file_password(name)? {
-                Ok(load_seb_file(path, Some(&pwd))?)
-            } else {
-                Err(anyhow!("Operación cancelada por el usuario"))
-            }
-        }
-        Err(e) => Err(e.into()),
-    }
 }
 
 fn default_demo_config() -> SebConfig {

@@ -11,11 +11,12 @@ echo "==> Instalando herramientas de escritorio y compositor labwc en Fedora 45 
 dnf -y install shared-mime-info desktop-file-utils labwc adwaita-icon-theme >/dev/null 2>&1 || true
 
 echo "==> Compilando seb-browser y seb-config-tool..."
-CARGO_TARGET_DIR="$TARGET_DIR" cargo build --workspace --bins
+CARGO_TARGET_DIR="$TARGET_DIR" cargo build --workspace
 
 echo "==> Instalando binarios en /usr/local/bin/..."
 install -Dm755 "$TARGET_DIR/debug/seb-browser" /usr/local/bin/seb-browser
 install -Dm755 "$TARGET_DIR/debug/seb-config-tool" /usr/local/bin/seb-config-tool
+install -Dm755 "$TARGET_DIR/debug/libseb_web_extension.so" /usr/local/lib/seb-linux/web-extensions/libseb_web_extension.so
 
 echo "==> Instalando sesión kiosco Wayland (labwc / sway / cage)..."
 install -Dm755 packaging/kiosk/seb-linux-kiosk.sh /usr/local/bin/seb-linux-kiosk
@@ -33,10 +34,13 @@ chmod 644 /usr/share/applications/seb-browser.desktop
 update-mime-database /usr/share/mime || true
 update-desktop-database /usr/share/applications || true
 
-echo "==> Creando configuración local por defecto (contraseña de salida: salir123)..."
-mkdir -p /root/.config/seb-linux
-/usr/local/bin/seb-browser --create-sample /root/.config/seb-linux/SebClientSettings.seb \
-    --url "http://127.0.0.1:8765" \
-    --quit-password "salir123"
+client_config="${HOME}/.config/seb-linux/SebClientSettings.seb"
+if [ ! -e "$client_config" ] && [ ! -L "$client_config" ]; then
+    echo "==> Creando configuración local de demostración (contraseña de salida: salir123)..."
+    mkdir -p "$(dirname "$client_config")"
+    /usr/local/bin/seb-browser --create-sample "$client_config" \
+        --url "http://127.0.0.1:8765" \
+        --quit-password "salir123"
+fi
 
 echo "INSTALLED_IN_FEDORA45_OK"

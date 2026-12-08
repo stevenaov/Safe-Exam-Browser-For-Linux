@@ -1,11 +1,22 @@
 use anyhow::{bail, Context, Result};
 use clap::Parser;
+#[cfg(target_os = "linux")]
+use seb_browser::client_settings;
+use seb_browser::config_source::{
+    is_seb_link, load_local_with_identity, load_remote, read_certificate_identity, read_settings,
+    unpack_settings,
+};
+#[cfg(target_os = "linux")]
+use seb_config::ConfigurationPurpose;
 use seb_config::{
-    load_seb_file, write_sample_seb_file, ConfigurationPurpose, CryptoError, SebConfig,
-    SebConfigError,
+    encode_seb_for_certificate, write_sample_seb_file, CertificateEncryption, CertificateIdentity,
+    SebConfig,
 };
 use seb_security::SecurityReport;
-use std::path::PathBuf;
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
 use tracing::info;
 
 #[derive(Debug, Parser)]
@@ -18,6 +29,9 @@ struct Cli {
     /// Archivo .seb o enlace seb:// / sebs:// (permite abrir con doble clic)
     target: Option<String>,
 
+    #[arg(long, hide = true, requires = "target")]
+    downloaded_config: bool,
+
     /// Archivo de configuración .seb a cargar
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -25,6 +39,14 @@ struct Cli {
     /// Contraseña para descifrar un archivo .seb protegido con contraseña
     #[arg(short, long)]
     password: Option<String>,
+
+    /// Identidad PKCS#12 (.p12 o .pfx) para abrir configuraciones cifradas con certificado
+    #[arg(long, conflicts_with_all = ["settings", "reset", "create_sample"])]
+    certificate_identity: Option<PathBuf>,
+
+    /// Archivo con la contraseña de la identidad PKCS#12, útil sin entorno gráfico
+    #[arg(long, requires = "certificate_identity")]
+    identity_password_file: Option<PathBuf>,
 
     /// URL inicial directa (útil para pruebas sin archivo .seb)
     #[arg(short, long)]
@@ -58,9 +80,25 @@ struct Cli {
     #[arg(long)]
     quit_password: Option<String>,
 
-    /// Contraseña de cifrado del archivo .seb de ejemplo (--create-sample)
+    /// Contraseña de cifrado del archivo de ejemplo o del bloque interno al cifrar con certificado
     #[arg(long)]
     file_password: Option<String>,
+
+    /// Crea una copia cifrada de un .seb existente con un certificado público
+    #[arg(long, requires_all = ["encrypt_with_certificate", "output"], conflicts_with_all = ["settings", "reset", "create_sample", "inspect_config"])]
+    encrypt_config: Option<PathBuf>,
+
+    /// Certificado público X.509 RSA en PEM o DER para --encrypt-config
+    #[arg(long, requires = "encrypt_config")]
+    encrypt_with_certificate: Option<PathBuf>,
+
+    /// Ruta de salida para --encrypt-config
+    #[arg(long, requires = "encrypt_config")]
+    output: Option<PathBuf>,
+
+    /// Escribe el formato histórico pkhs en vez del híbrido phsk
+    #[arg(long, requires = "encrypt_config")]
+    legacy_certificate: bool,
 }
 
 fn main() -> Result<()> {
@@ -90,7 +128,7 @@ fn main() -> Result<()> {
         let initial = cli.config.clone().or_else(|| {
             cli.target
                 .as_ref()
-                .filter(|t| !t.starts_with("seb://") && !t.starts_with("sebs://"))
+                .filter(|t| !is_seb_link(t))
                 .map(PathBuf::from)
         });
         #[cfg(target_os = "linux")]
@@ -129,31 +167,71 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let identity = cli
+        .certificate_identity
+        .as_deref()
+        .map(|path| read_certificate_identity(path, cli.identity_password_file.as_deref()))
+        .transpose()?;
+
+    if let (Some(input), Some(certificate), Some(output)) = (
+        cli.encrypt_config.as_deref(),
+        cli.encrypt_with_certificate.as_deref(),
+        cli.output.as_deref(),
+    ) {
+        let mode = if cli.legacy_certificate {
+            CertificateEncryption::Legacy
+        } else {
+            CertificateEncryption::Hybrid
+        };
+        return encrypt_config(input, certificate, output, mode, &cli, identity.as_ref());
+    }
+
     // 2. Inspeccionar un archivo .seb existente
     if let Some(inspect_path) = &cli.inspect_config {
-        let cfg = load_seb_file(inspect_path, cli.password.as_deref())
-            .with_context(|| format!("no se pudo leer {}", inspect_path.display()))?;
+        let cfg = (|| -> Result<SebConfig> {
+            let bytes = std::fs::read(inspect_path)?;
+            read_settings(
+                &bytes,
+                cli.password.as_deref(),
+                identity.as_ref(),
+                "archivo .seb",
+                false,
+            )
+        })()
+        .with_context(|| format!("no se pudo leer {}", inspect_path.display()))?;
         println!("{}", serde_json::to_string_pretty(&cfg)?);
         return Ok(());
     }
 
     // 3. Resolver configuración (incluye doble clic en .seb, seb:// y ConfigureClient)
-    let (config, opened_file_path) = resolve_config(&cli)?;
+    let (config, source_bytes) = resolve_config(&cli, identity.as_ref())?;
 
-    // 3.5. Si se abrió un archivo .seb con sebConfigPurpose == ConfigureClient (1),
-    // guardarlo permanentemente como SebClientSettings.seb (igual que SEB Windows).
     #[cfg(target_os = "linux")]
     if !cli.check_security {
-        if let Some(ref src_path) = opened_file_path {
-            if config.config_purpose == ConfigurationPurpose::ConfigureClient {
-                let should_launch = handle_client_configuration(src_path, &config)?;
+        let downloaded = cli.downloaded_config
+            || (cli.config.is_none() && cli.target.as_deref().is_some_and(is_seb_link));
+        if downloaded && !seb_browser::browser::confirm_downloaded_config(&config)? {
+            return Ok(());
+        }
+        if let Some(bytes) = source_bytes.as_deref() {
+            if config.config_purpose == ConfigurationPurpose::ConfigureClient
+                && client_settings::replace(bytes)?
+            {
+                let path = client_settings::path();
+                let should_launch = seb_browser::browser::confirm_start_after_client_config(
+                    &path.to_string_lossy(),
+                )?;
                 if !should_launch {
-                    info!("Configuración del cliente guardada; saliendo según elección del usuario.");
+                    info!(
+                        "Configuración del cliente guardada; saliendo según elección del usuario."
+                    );
                     return Ok(());
                 }
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = source_bytes;
 
     // 4. Si no estamos en --check-security ni --dev-mode, ofrecer cierre guiado de procesos prohibidos
     #[cfg(target_os = "linux")]
@@ -199,51 +277,76 @@ fn main() -> Result<()> {
     }
 }
 
-fn resolve_config(cli: &Cli) -> Result<(SebConfig, Option<PathBuf>)> {
+fn encrypt_config(
+    input: &Path,
+    certificate: &Path,
+    output: &Path,
+    mode: CertificateEncryption,
+    cli: &Cli,
+    identity: Option<&CertificateIdentity>,
+) -> Result<()> {
+    let source =
+        std::fs::read(input).with_context(|| format!("no se pudo leer {}", input.display()))?;
+    let plain = unpack_settings(
+        &source,
+        cli.password.as_deref(),
+        identity,
+        "archivo .seb",
+        false,
+    )?;
+    SebConfig::parse_plist_bytes(&plain)?;
+    let certificate =
+        std::fs::read(certificate).context("no se pudo leer el certificado público")?;
+    let encrypted =
+        encode_seb_for_certificate(&plain, &certificate, mode, cli.file_password.as_deref())?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(&encrypted)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(output)
+        .with_context(|| format!("no se pudo crear {}", output.display()))?;
+    println!("Se creó la configuración cifrada en {}", output.display());
+    Ok(())
+}
+
+fn resolve_config(
+    cli: &Cli,
+    identity: Option<&CertificateIdentity>,
+) -> Result<(SebConfig, Option<Vec<u8>>)> {
     // Prioridad 1: --config explícito o argumento posicional de archivo .seb (soporta file:// URI)
     let file_candidate = cli.config.clone().or_else(|| {
-        cli.target
-            .as_ref()
-            .filter(|t| !t.starts_with("seb://") && !t.starts_with("sebs://"))
-            .map(|t| {
-                if t.starts_with("file://") {
-                    url::Url::parse(t)
-                        .ok()
-                        .and_then(|u| u.to_file_path().ok())
-                        .unwrap_or_else(|| PathBuf::from(t))
-                } else {
-                    PathBuf::from(t)
-                }
-            })
+        cli.target.as_ref().filter(|t| !is_seb_link(t)).map(|t| {
+            if t.starts_with("file://") {
+                url::Url::parse(t)
+                    .ok()
+                    .and_then(|u| u.to_file_path().ok())
+                    .unwrap_or_else(|| PathBuf::from(t))
+            } else {
+                PathBuf::from(t)
+            }
+        })
     });
 
     if let Some(cfg_path) = file_candidate {
-        let cfg = load_seb_with_fallback_prompt(&cfg_path, cli.password.as_deref())?;
-        return Ok((cfg, Some(cfg_path)));
+        let (cfg, bytes) = load_local_with_identity(&cfg_path, cli.password.as_deref(), identity)?;
+        return Ok((cfg, Some(bytes)));
     }
 
-    // Prioridad 2: enlace seb:// o sebs:// (abre la URL HTTP/HTTPS correspondiente)
-    if let Some(ref target) = cli.target {
-        if let Some(rest) = target.strip_prefix("sebs://") {
-            let url = format!("https://{rest}");
-            let dict = SebConfig::build_sample_plist(&url, cli.quit_password.as_deref());
-            return Ok((SebConfig::from_dictionary(&dict)?, None));
-        }
-        if let Some(rest) = target.strip_prefix("seb://") {
-            let url = format!("http://{rest}");
-            let dict = SebConfig::build_sample_plist(&url, cli.quit_password.as_deref());
-            return Ok((SebConfig::from_dictionary(&dict)?, None));
-        }
+    // Prioridad 2: descargar una configuración mediante seb:// o sebs://.
+    if let Some(target) = cli.target.as_deref().filter(|target| is_seb_link(target)) {
+        let (cfg, bytes) = load_remote(target, cli.password.as_deref(), identity)?;
+        return Ok((cfg, Some(bytes)));
     }
 
     // Prioridad 3: configuración por defecto del cliente (~/.config/seb-linux/SebClientSettings.seb)
     #[cfg(target_os = "linux")]
     if cli.url.is_none() {
-        let default_path = seb_browser::config_tool::client_settings_path();
-        if default_path.exists() {
-            if let Ok(cfg) = load_seb_file(&default_path, cli.password.as_deref()) {
-                return Ok((cfg, None));
-            }
+        if let Some(cfg) = client_settings::load_with_identity(cli.password.as_deref(), identity)? {
+            return Ok((cfg, None));
         }
     }
 
@@ -254,124 +357,30 @@ fn resolve_config(cli: &Cli) -> Result<(SebConfig, Option<PathBuf>)> {
 
 #[cfg(target_os = "linux")]
 fn handle_reset_client() -> Result<()> {
-    let path = seb_browser::config_tool::client_settings_path();
-    if !path.exists() {
+    let path = client_settings::path();
+    if client_settings::reset()? {
+        println!(
+            "Configuración del cliente restablecida: se eliminó {}",
+            path.display()
+        );
+    } else {
         println!(
             "No existe ninguna configuración local guardada en {}.",
             path.display()
         );
-        return Ok(());
     }
-    if let Ok(existing) = load_seb_file(&path, None) {
-        if existing.hashed_admin_password.is_some() {
-            let Some(pwd) = seb_browser::browser::prompt_admin_password(
-                "SEB-Linux Reset",
-                "La configuración del cliente está protegida.\nIngresa la contraseña de administrador para restablecerla:",
-            )?
-            else {
-                bail!("Restablecimiento cancelado por el usuario.");
-            };
-            if !existing.verify_admin_password(&pwd) {
-                bail!("Contraseña de administrador incorrecta.");
-            }
-        }
-    }
-    std::fs::remove_file(&path)?;
-    println!("Configuración del cliente restablecida: se eliminó {}", path.display());
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn handle_client_configuration(src_path: &PathBuf, next_config: &SebConfig) -> Result<bool> {
-    let dest_path = seb_browser::config_tool::client_settings_path();
-
-    // Si ya existe una configuración local protegida con otra contraseña de administrador,
-    // pedir autenticación igual que `IsRequiredToAuthenticateForClientConfiguration`.
-    if dest_path.exists() && dest_path != *src_path {
-        if let Ok(existing) = load_seb_file(&dest_path, None) {
-            if let Some(ref existing_admin) = existing.hashed_admin_password {
-                let same_admin = next_config
-                    .hashed_admin_password
-                    .as_ref()
-                    .map(|h| h.eq_ignore_ascii_case(existing_admin))
-                    .unwrap_or(false);
-                if !same_admin {
-                    let mut authorized = false;
-                    for attempt in 1..=5 {
-                        let msg = if attempt == 1 {
-                            "Ya existe una configuración local protegida.\nIngresa la contraseña de administrador actual para reemplazarla:"
-                        } else {
-                            "Contraseña incorrecta. Ingresa la contraseña de administrador actual:"
-                        };
-                        let Some(pwd) = seb_browser::browser::prompt_admin_password(
-                            "Autenticación de administrador",
-                            msg,
-                        )?
-                        else {
-                            bail!("Reconfiguración del cliente cancelada por el usuario.");
-                        };
-                        if existing.verify_admin_password(&pwd) {
-                            authorized = true;
-                            break;
-                        }
-                    }
-                    if !authorized {
-                        bail!("Se agotaron los intentos de contraseña de administrador.");
-                    }
-                }
-            }
-        }
-    }
-
-    if let Some(parent) = dest_path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if dest_path != *src_path {
-        std::fs::copy(src_path, &dest_path).with_context(|| {
-            format!(
-                "no se pudo guardar la configuración del cliente en {}",
-                dest_path.display()
-            )
-        })?;
-    }
-    info!(
-        "Configuración del cliente guardada permanentemente en {}",
-        dest_path.display()
-    );
-
-    seb_browser::browser::confirm_start_after_client_config(&dest_path.to_string_lossy())
-}
-
-fn load_seb_with_fallback_prompt(path: &PathBuf, cli_password: Option<&str>) -> Result<SebConfig> {
-    match load_seb_file(path, cli_password) {
-        Ok(cfg) => Ok(cfg),
-        Err(SebConfigError::Crypto(CryptoError::PasswordRequired)) if cli_password.is_none() => {
-            #[cfg(target_os = "linux")]
-            {
-                let filename = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("archivo.seb");
-                if let Some(pwd) = seb_browser::browser::prompt_seb_file_password(filename)? {
-                    return load_seb_file(path, Some(&pwd))
-                        .with_context(|| format!("contraseña incorrecta para {}", path.display()));
-                }
-                bail!("Apertura cancelada por el usuario.");
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                bail!("El archivo .seb está cifrado; usa --password.");
-            }
-        }
-        Err(e) => Err(e).with_context(|| format!("error al cargar {}", path.display())),
-    }
 }
 
 fn print_security_report(report: &SecurityReport) {
     println!("=== Auditoría de Seguridad SEB-Linux ===");
     println!(
         "Estado general    : {}",
-        if report.passed { "APROBADO" } else { "BLOQUEADO" }
+        if report.passed {
+            "APROBADO"
+        } else {
+            "BLOQUEADO"
+        }
     );
     println!(
         "Sesión gráfica    : {} (kiosco cage: {}, pantallas: {})",
@@ -386,19 +395,12 @@ fn print_security_report(report: &SecurityReport) {
     println!(
         "Virtualización    : {}",
         if report.vm.is_virtualized {
-            report
-                .vm
-                .detected_vendor
-                .as_deref()
-                .unwrap_or("detectada")
+            report.vm.detected_vendor.as_deref().unwrap_or("detectada")
         } else {
             "ninguna (hardware nativo)"
         }
     );
-    println!(
-        "Procesos bloqueados: {}",
-        report.prohibited_processes.len()
-    );
+    println!("Procesos bloqueados: {}", report.prohibited_processes.len());
 
     if !report.warnings.is_empty() {
         println!("\nAdvertencias:");

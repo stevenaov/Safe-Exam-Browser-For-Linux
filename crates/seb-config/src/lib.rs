@@ -1,16 +1,20 @@
+mod certificate;
 pub mod config_key;
 pub mod crypto;
 pub mod plist_parser;
 pub mod url_filter;
+mod web_policy;
 
 pub use config_key::{compute_config_key, compute_config_key_hash};
-pub use crypto::{decode_seb_container, encode_password_seb, encode_plain_seb, CryptoError};
+pub use certificate::{CertificateEncryption, CertificateIdentity};
+pub use crypto::{decode_seb_container, decode_seb_with_identity, encode_password_seb, encode_plain_seb, encode_seb_for_certificate, CryptoError};
 pub use plist_parser::{
     sha256_hex, AudioConfig, BrowserViewMode, BrowserWindowSettings, ConfigurationPurpose,
     HookedKeys, ParseError, PopupPolicy, ProcessRule, ProxyConfig, SebConfig, WindowPosition,
     WindowUrlPolicy,
 };
 pub use url_filter::{FilterAction, UrlFilterEngine, UrlFilterRule};
+pub use web_policy::WebPolicy;
 
 use std::path::Path;
 use thiserror::Error;
@@ -43,19 +47,40 @@ pub fn save_seb_file(
     config: &SebConfig,
     file_password: Option<&str>,
 ) -> Result<String, SebConfigError> {
-    let dict = config.to_dictionary();
-    let config_key = compute_config_key(&dict);
-    let mut xml_buf = Vec::new();
-    plist::to_writer_xml(&mut xml_buf, &plist::Value::Dictionary(dict))
-        .map_err(ParseError::InvalidPlist)?;
+    let (encoded, config_key) = encode_config(config, file_password)?;
+    std::fs::write(path, encoded)?;
+    Ok(config_key)
+}
 
+pub fn encode_config(
+    config: &SebConfig,
+    file_password: Option<&str>,
+) -> Result<(Vec<u8>, String), SebConfigError> {
+    let (xml_buf, config_key) = config_xml(config)?;
     let encoded = match file_password.filter(|p| !p.is_empty()) {
         Some(pwd) => encode_password_seb(&xml_buf, pwd)?,
         None => encode_plain_seb(&xml_buf)?,
     };
 
-    std::fs::write(path, &encoded)?;
-    Ok(config_key)
+    Ok((encoded, config_key))
+}
+
+pub fn encode_config_for_certificate(
+    config: &SebConfig,
+    certificate: &[u8],
+    file_password: Option<&str>,
+) -> Result<(Vec<u8>, String), SebConfigError> {
+    let (xml, config_key) = config_xml(config)?;
+    let encoded = encode_seb_for_certificate(&xml, certificate, CertificateEncryption::Hybrid, file_password)?;
+    Ok((encoded, config_key))
+}
+
+fn config_xml(config: &SebConfig) -> Result<(Vec<u8>, String), SebConfigError> {
+    let dict = config.to_dictionary();
+    let config_key = compute_config_key(&dict);
+    let mut xml = Vec::new();
+    plist::to_writer_xml(&mut xml, &plist::Value::Dictionary(dict)).map_err(ParseError::InvalidPlist)?;
+    Ok((xml, config_key))
 }
 
 /// Genera y guarda un archivo `.seb` de ejemplo (sin cifrar o cifrado con contraseña).

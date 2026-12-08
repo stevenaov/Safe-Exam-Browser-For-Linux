@@ -4,6 +4,7 @@ members = [
     "crates/seb-config",
     "crates/seb-security",
     "crates/seb-browser",
+    "crates/seb-web-extension",
 ]
 
 [workspace.package]

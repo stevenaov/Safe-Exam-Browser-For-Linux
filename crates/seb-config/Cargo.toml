@@ -21,3 +21,4 @@ pbkdf2.workspace = true
 rand.workspace = true
 regex.workspace = true
 url.workspace = true
+openssl = "0.10"

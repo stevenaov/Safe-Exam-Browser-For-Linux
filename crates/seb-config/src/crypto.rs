@@ -1,4 +1,5 @@
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use crate::certificate::{self, CertificateEncryption, CertificateIdentity};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use hmac::{Hmac, Mac};
 use pbkdf2::pbkdf2_hmac;
@@ -15,6 +16,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 const RNCRYPTOR_PBKDF2_ITERATIONS: u32 = 10_000;
 const RNCRYPTOR_HEADER_LEN: usize = 34; // version(1) + options(1) + enc_salt(8) + hmac_salt(8) + iv(16)
 const RNCRYPTOR_HMAC_LEN: usize = 32;
+const MAX_DECOMPRESSED_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum CryptoError {
@@ -22,6 +24,8 @@ pub enum CryptoError {
     EmptyInput,
     #[error("error al descomprimir gzip: {0}")]
     GzipError(#[from] std::io::Error),
+    #[error("el contenido descomprimido del .seb excede 64 MiB")]
+    DecompressedSizeLimit,
     #[error("el archivo .seb está cifrado con contraseña; proporciónala con --password")]
     PasswordRequired,
     #[error("contraseña incorrecta o archivo .seb dañado (HMAC inválido)")]
@@ -30,6 +34,18 @@ pub enum CryptoError {
     UnsupportedRncryptorVersion(u8),
     #[error("cifrado por certificado ({0}) aún no soportado en esta versión")]
     UnsupportedCertificateEncryption(String),
+    #[error("selecciona el certificado PKCS#12 con la clave privada de este archivo .seb")]
+    CertificateRequired,
+    #[error("la clave privada no corresponde al certificado de este archivo .seb")]
+    CertificateMismatch,
+    #[error("la identidad PKCS#12 debe contener un certificado y una clave privada RSA")]
+    MissingCertificateKey,
+    #[error("contraseña de certificado inválida")]
+    InvalidCertificatePassword,
+    #[error("contenedor cifrado con certificado inválido o demasiado grande")]
+    InvalidCertificateEnvelope,
+    #[error("error al procesar el certificado o la clave RSA: {0}")]
+    Certificate(#[from] openssl::error::ErrorStack),
     #[error("error al descifrar bloque AES-256-CBC")]
     DecryptFailed,
 }
@@ -37,6 +53,14 @@ pub enum CryptoError {
 /// Decodifica el contenedor .seb (gzip externo + prefijo `plnd`/`pswd`/`pwcc` + gzip interno)
 /// y devuelve los bytes del plist XML/binario listo para parsear.
 pub fn decode_seb_container(raw: &[u8], password: Option<&str>) -> Result<Vec<u8>, CryptoError> {
+    decode_seb_with_identity(raw, password, None)
+}
+
+pub fn decode_seb_with_identity(
+    raw: &[u8],
+    password: Option<&str>,
+    identity: Option<&CertificateIdentity>,
+) -> Result<Vec<u8>, CryptoError> {
     if raw.is_empty() {
         return Err(CryptoError::EmptyInput);
     }
@@ -108,10 +132,16 @@ pub fn decode_seb_container(raw: &[u8], password: Option<&str>) -> Result<Vec<u8
                 Ok(decrypted)
             }
         }
-        b"pkph" | b"phsk" => {
-            let tag = String::from_utf8_lossy(prefix).to_string();
-            Err(CryptoError::UnsupportedCertificateEncryption(tag))
+        b"pkhs" | b"phsk" => {
+            let identity = identity.ok_or(CryptoError::CertificateRequired)?;
+            let mode = if prefix == b"pkhs" { CertificateEncryption::Legacy } else { CertificateEncryption::Hybrid };
+            let inner = identity.decrypt(payload, mode)?;
+            match decode_seb_container(&inner, password) {
+                Err(CryptoError::CertificateRequired) => Err(CryptoError::InvalidCertificateEnvelope),
+                result => result,
+            }
         }
+        b"pkph" => Err(CryptoError::UnsupportedCertificateEncryption("pkph".into())),
         _ => {
             // Intento de respaldo: algunos archivos pueden venir doblemente comprimidos.
             if is_gzip(&inner) {
@@ -121,6 +151,24 @@ pub fn decode_seb_container(raw: &[u8], password: Option<&str>) -> Result<Vec<u8
             }
         }
     }
+}
+
+pub fn encode_seb_for_certificate(
+    plist_bytes: &[u8],
+    certificate: &[u8],
+    mode: CertificateEncryption,
+    password: Option<&str>,
+) -> Result<Vec<u8>, CryptoError> {
+    let inner = match password {
+        Some(password) => encode_password_block(plist_bytes, password)?,
+        None => {
+            let mut plain = Vec::with_capacity(4 + plist_bytes.len());
+            plain.extend_from_slice(b"plnd");
+            plain.extend_from_slice(plist_bytes);
+            gzip(&plain)?
+        }
+    };
+    gzip(&certificate::encrypt(&inner, certificate, mode)?)
 }
 
 /// Empaqueta bytes XML plist en un archivo `.seb` sin cifrar (`plnd` + gzip).
@@ -134,12 +182,16 @@ pub fn encode_plain_seb(plist_bytes: &[u8]) -> Result<Vec<u8>, CryptoError> {
 
 /// Empaqueta bytes XML plist en un archivo `.seb` cifrado con contraseña (`pswd` + RNCryptor v2 + gzip).
 pub fn encode_password_seb(plist_bytes: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+    gzip(&encode_password_block(plist_bytes, password)?)
+}
+
+fn encode_password_block(plist_bytes: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     let compressed_plist = gzip(plist_bytes)?;
     let encrypted = encrypt_rncryptor(&compressed_plist, password)?;
     let mut prefixed = Vec::with_capacity(4 + encrypted.len());
     prefixed.extend_from_slice(b"pswd");
     prefixed.extend_from_slice(&encrypted);
-    gzip(&prefixed)
+    Ok(prefixed)
 }
 
 fn is_gzip(data: &[u8]) -> bool {
@@ -158,9 +210,12 @@ fn looks_like_plist(data: &[u8]) -> bool {
 }
 
 fn gunzip(data: &[u8]) -> Result<Vec<u8>, CryptoError> {
-    let mut decoder = GzDecoder::new(data);
+    let decoder = GzDecoder::new(data);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    decoder.take(MAX_DECOMPRESSED_SIZE + 1).read_to_end(&mut out)?;
+    if out.len() as u64 > MAX_DECOMPRESSED_SIZE {
+        return Err(CryptoError::DecompressedSizeLimit);
+    }
     Ok(out)
 }
 
@@ -170,7 +225,7 @@ fn gzip(data: &[u8]) -> Result<Vec<u8>, CryptoError> {
     Ok(encoder.finish()?)
 }
 
-fn decrypt_rncryptor(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn decrypt_rncryptor(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     if data.len() <= RNCRYPTOR_HEADER_LEN + RNCRYPTOR_HMAC_LEN {
         return Err(CryptoError::InvalidPasswordOrCorrupt);
     }
@@ -215,7 +270,7 @@ fn decrypt_rncryptor(data: &[u8], password: &str) -> Result<Vec<u8>, CryptoError
     Ok(plaintext.to_vec())
 }
 
-fn encrypt_rncryptor(plaintext: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
+pub(crate) fn encrypt_rncryptor(plaintext: &[u8], password: &str) -> Result<Vec<u8>, CryptoError> {
     let mut rng = rand::thread_rng();
     let mut enc_salt = [0u8; 8];
     let mut hmac_salt = [0u8; 8];

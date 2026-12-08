@@ -88,6 +88,16 @@ impl SecurityReport {
         }
 
         // 3. Sesión kiosco Wayland
+        if std::env::var("SEB_KIOSK_COMPOSITOR").as_deref() == Ok("cage")
+            && config.permitted_processes.iter().any(|rule| rule.active)
+        {
+            let message = "La configuración admite aplicaciones externas. Usa labwc o sway para esta sesión; cage solo admite una aplicación.";
+            if dev_mode {
+                warnings.push(format!("[dev-mode] {message}"));
+            } else {
+                violations.push(message.into());
+            }
+        }
         if !display.kiosk_compositor_detected {
             warnings.push(
                 "No se detectó compositor kiosco dedicado (`labwc`/`sway`/`cage`). Para aislamiento completo, inicia desde la sesión 'SEB-Linux Kiosk' en GDM/SDDM."

@@ -16,11 +16,12 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "==> Compilando seb-browser y seb-config-tool en modo release..."
-cargo build --release -p seb-browser
+cargo build --release --workspace
 
 echo "==> Instalando binarios..."
 sudo install -Dm755 target/release/seb-browser /usr/local/bin/seb-browser
 sudo install -Dm755 target/release/seb-config-tool /usr/local/bin/seb-config-tool
+sudo install -Dm755 target/release/libseb_web_extension.so /usr/local/lib/seb-linux/web-extensions/libseb_web_extension.so
 
 echo "==> Instalando sesión Wayland Kiosco multi-app (labwc / sway / cage)..."
 sudo install -Dm755 packaging/kiosk/seb-linux-kiosk.sh /usr/local/bin/seb-linux-kiosk

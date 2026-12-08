@@ -607,7 +607,7 @@ impl SebConfig {
             show_file_system_element_path: get_bool(dict, "browserShowFileSystemElementPath", true),
             download_directory: get_string(dict, "downloadDirectoryWin")
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "/tmp/seb-downloads".into()),
+                .unwrap_or_default(),
             use_temp_down_upload_dir: get_bool(dict, "useTemporaryDownUploadDirectory", false),
             download_pdf_files: get_bool(dict, "downloadPDFFiles", false),
             allow_pdf_reader_toolbar: get_bool(dict, "allowPDFReaderToolbar", false),

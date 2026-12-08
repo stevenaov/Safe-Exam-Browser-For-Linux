@@ -1,6 +1,6 @@
 # Arquitectura Técnica de SEB-Linux (v0.4.0-experimental)
 
-SEB-Linux está estructurado como un **workspace de Rust** dividido en 3 crates con responsabilidades bien separadas, más scripts de integración con el escritorio Linux y un laboratorio local de pruebas.
+SEB-Linux está estructurado como un **workspace de Rust** dividido en cuatro crates, más scripts de integración con el escritorio Linux y un laboratorio local de pruebas.
 
 ## Mapa de carpetas
 
@@ -13,9 +13,10 @@ seb-linux/
 │   ├── ESTADO_DEL_PROYECTO.md          # Progreso actual, pruebas y pendientes
 │   └── GUIA_USO_E_INSTALACION.md       # Guía práctica para Fedora, Ubuntu y WSL2
 ├── crates/
-│   ├── seb-config/                     # Formato .seb completo, criptografía, filtros y Config Key
+│   ├── seb-config/                     # Contenedores .seb, criptografía, filtros y Config Key
 │   ├── seb-security/                   # Seguridad Linux, audio, Wi-Fi, teclado, pantallas y AlwaysOn
-│   └── seb-browser/                    # Binarios gráficos: seb-browser y seb-config-tool
+│   ├── seb-browser/                    # Binarios gráficos: seb-browser y seb-config-tool
+│   └── seb-web-extension/              # Extensión del proceso de WebKitGTK
 ├── packaging/
 │   ├── install-fedora.sh               # Instalador completo para Fedora (dnf)
 │   ├── install-ubuntu.sh               # Instalador completo para Ubuntu/Debian (apt)
@@ -33,10 +34,11 @@ Implementa la especificación abierta de archivos `.seb` tomando como referencia
 | Archivo | Responsabilidad |
 |---|---|
 | `src/crypto.rs` | Decodificación y codificación del contenedor `.seb`: capa `gzip`, `plnd`, `pswd` y `pwcc` (RNCryptor AES-256-CBC + PBKDF2-HMAC-SHA1 + HMAC-SHA256, prueba automática de contraseña vacía `""` y hash SHA-256 en `pwcc`). |
-| `src/plist_parser.rs` | Modelo completo `SebConfig` con los mismos valores por defecto que SEB Windows 3.x: `BrowserViewMode`, `BrowserWindowSettings` independientes (`main_window` y `additional_window` con tamaño/posición/`UrlPolicy`/`allowReload`/`showReloadWarning`), `AudioConfig`, umbrales de batería, Action Center (`showSideMenu`), `allowApplicationLog` + `showApplicationLogButton`, cámara/micrófono, User-Agent, `displayAlwaysOn`/`systemAlwaysOn`, `allowedDisplayBuiltinEnforce`, `HookedKeys`, `ProxyConfig`, `permittedProcesses` y `prohibitedProcesses`. |
+| `src/certificate.rs` | Importación de identidades PKCS#12 RSA y cifrado por certificado en formatos `pkhs` y `phsk`. |
+| `src/plist_parser.rs` | Modelo `SebConfig` con los ajustes implementados y sus valores por defecto, tomando como referencia SEB Windows 3.x. Incluye ajustes independientes de ventanas, audio, batería, barra de tareas, captura multimedia, energía, pantallas, atajos, proxy y procesos. |
 | `src/url_filter.rs` | Motor de filtrado de URLs (`UrlFilterEngine`): reglas *Allow/Block* con wildcards y regex, más bloqueo permanente de `file://` y `javascript:`. |
 | `src/config_key.rs` | Cálculo canónico del *Config Key* (SHA-256) y `compute_config_key_hash`. |
-| `src/lib.rs` | API pública (`load_seb_file`, `load_seb_bytes`, `save_seb_file`, `write_sample_seb_file`) y **8 pruebas unitarias**. |
+| `src/lib.rs` | API pública (`load_seb_file`, `load_seb_bytes`, `save_seb_file`, `write_sample_seb_file`) y serialización de configuraciones para el editor. |
 
 ---
 
@@ -63,6 +65,7 @@ Compila dos binarios gráficos nativos con **GTK 3** y **WebKitGTK 4.1** (`v2_32
 ### Binario `seb-browser` (`src/main.rs`)
 - **CLI, doble clic y Reset Utility:** abre `*.seb`, URIs `file://`, enlaces `seb://` / `sebs://`, soporta `--settings`, `--reset` (equivalente a `SafeExamBrowser.ResetUtility`), `--dev-mode`, `--check-security`, `--inspect-config` y `--create-sample`.
 - **Persistencia `ConfigureClient` (`sebConfigPurpose = 1`):** guarda una copia permanente en `~/.config/seb-linux/SebClientSettings.seb` (pidiendo `hashedAdminPassword` si reemplaza una configuración protegida distinta).
+- **Fuentes y almacenamiento:** `config_source.rs` descarga enlaces SEB y comparte el mismo decodificador que los archivos locales. `client_settings.rs` centraliza la autorización y el reemplazo atómico del archivo local entre CLI y editor. `browser/downloads.rs` aplica las políticas de descarga de ambas ventanas.
 - **Módulos gráficos:**
   - `src/shell.rs`: **Taskbar** fiel a `Taskbar.xaml` + `ShellOperation.cs` (mostrando estrictamente lo habilitado por el `.seb`), **Action Center** deslizante (`showSideMenu`, `Ctrl+Shift+M`), popovers interactivos de **Audio** (slider 0–100% + Mute), **Red/Wi-Fi** (`nmcli`), **Teclado** (`setxkbmap`), **Ventanas abiertas** y diálogo **Acerca de**.
   - `src/browser.rs`: ventana principal y ventanas adicionales respetando `BrowserWindowSettings` independientes (tamaño porcentual/absoluto, posición, `browserViewMode`, `UrlPolicy`, barra de direcciones, Atrás/Adelante dinámicos, Recargar con advertencia `showReloadWarning`, menú `≡` con Zoom/Buscar/DevTools, barra de búsqueda con *Mayús./Minús.*), `BlockedPage.html` nativa, descargas controladas + apertura de `.seb` descargados (`downloadAndOpenSebConfig`), bloqueo de subidas (`allowUploads`), permisos de cámara/micrófono, `quitURLRestart`, User-Agent configurable, `HookedKeys`, Proxy personalizado y soporte para `enableSebBrowser = false`.
@@ -71,12 +74,16 @@ Compila dos binarios gráficos nativos con **GTK 3** y **WebKitGTK 4.1** (`v2_32
   - `src/log_window.rs`: visor `LogWindow` de eventos en vivo (solo visible si `allowApplicationLog = true`).
 
 ### Binario `seb-config-tool` (`src/bin/seb-config-tool.rs` + `src/config_tool.rs`)
-- Interfaz completa de **10 pestañas** con desplazamiento cubriendo el esquema de SEB Windows: **General**, **Archivo .seb** (incluye botón *Restablecer cliente*), **Interfaz** (ventana, barra de tareas, Action Center, audio inicial, umbrales de batería), **Navegador** (ventana principal, ventanas adicionales, funciones, privacidad, User-Agent), **Down/Uploads**, **Examen**, **Aplicaciones** (tablas interactivas), **Red y Filtro** (tabla + Proxies), **Hooked Keys** y **Seguridad**.
+- Interfaz de **10 pestañas** para los ajustes implementados. Incluye el restablecimiento del cliente, la edición de reglas y aplicaciones, y el guardado con certificado X.509.
 - Protegido al inicio con `hashedAdminPassword` igual que `SEBConfigTool.exe`.
 
 ---
 
-## 4. Integración de escritorio y Modo Kiosco Wayland (`packaging/`)
+## 4. Extensión de WebKitGTK (`seb-web-extension`)
+
+La biblioteca se carga en el proceso web antes de abrir el examen. Comparte con `seb-config` las reglas de URL y el cálculo de hash. Interviene en las peticiones y redirecciones de WebKitGTK para aplicar `URLFilterEnableContentFilter` y acotar `ConfigKeyHash` al origen del examen. También publica la API JavaScript de Config Key en los documentos principales de ese origen.
+
+## 5. Integración de escritorio y Modo Kiosco Wayland (`packaging/`)
 
 - **Doble clic y enlaces:** `packaging/desktop/seb-linux-mime.xml`, `seb-browser.desktop` y `seb-config-tool.desktop`.
 - **Sesión Kiosco multi-app:** `packaging/kiosk/seb-linux-kiosk.desktop` registra **`SEB-Linux Kiosk (Wayland)`** en GDM/SDDM usando **`labwc`** (`rc.xml` sin atajos de escritorio), con respaldo automático en **`sway`** y **`cage`**.

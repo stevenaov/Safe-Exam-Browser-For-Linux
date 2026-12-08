@@ -6,11 +6,43 @@ y muestra el User-Agent y las cabeceras recibidas por el navegador.
 """
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hashlib
 import html
+import plistlib
 import sys
 
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+ORIGIN = f"http://127.0.0.1:{PORT}"
+
+
+def demo_config():
+    return plistlib.dumps({
+        "startURL": f"{ORIGIN}/exam",
+        "sendBrowserExamKey": True,
+        "URLFilterEnable": True,
+        "URLFilterEnableContentFilter": True,
+        "URLFilterRules": [
+            {"active": True, "action": 1, "expression": f"{ORIGIN}/*"},
+            {"active": True, "action": 0, "expression": f"{ORIGIN}/blocked-resource"},
+        ],
+        "allowVirtualMachine": True,
+        "clipboardPolicy": 0,
+        "allowQuit": True,
+        "hashedQuitPassword": hashlib.sha256(b"salir123").hexdigest(),
+        "quitURL": f"{ORIGIN}/restart-exam",
+        "quitURLRestart": True,
+        "showSideMenu": True,
+        "showTaskBar": True,
+        "showReloadButton": True,
+        "allowReload": True,
+        "enableBrowserWindowToolbar": True,
+        "allowNavigation": True,
+        "allowDownloads": True,
+        "allowApplicationLog": True,
+        "enableRightMouse": False,
+        "allowDeveloperConsole": False,
+    })
 
 
 class MockLmsHandler(BaseHTTPRequestHandler):
@@ -18,7 +50,20 @@ class MockLmsHandler(BaseHTTPRequestHandler):
         ua = html.escape(self.headers.get("User-Agent", "(desconocido)"))
         path = self.path.split("?")[0]
 
+        if path == "/session":
+            self.send_response(302)
+            self.send_header("Location", "/demo.seb")
+            self.end_headers()
+            return
+        if path == "/demo.seb":
+            self.respond(demo_config(), "application/seb")
+            return
+        if path in {"/allowed-resource", "/blocked-resource"}:
+            self.respond(b"Recurso del laboratorio", "text/plain; charset=utf-8")
+            return
+
         if path == "/exam":
+            header = html.escape(self.headers.get("X-SafeExamBrowser-ConfigKeyHash", "sin cabecera"))
             body = f"""<!doctype html>
 <html lang="es">
 <head>
@@ -41,11 +86,16 @@ class MockLmsHandler(BaseHTTPRequestHandler):
     <h1>Examen de Demostración (Laboratorio Local)</h1>
     <p>Esta página sirve para probar el modo kiosco, los bloqueos de atajos y el filtro de URLs de <strong>SEB-Linux</strong>.</p>
     <div class="meta">User-Agent detectado: {ua}</div>
+    <div class="meta">
+      <div>Config Key por HTTP: <code id="http-key">{header}</code></div>
+      <div id="api-status">Comprobando Config Key por JavaScript…</div>
+      <div id="filter-status">Comprobando filtro de subrecursos…</div>
+    </div>
 
     <div class="q">
-      <strong>Pregunta 1:</strong> ¿Qué compositor Wayland utiliza SEB-Linux para aislar la sesión de examen?
-      <label><input type="radio" name="q1" /> cage (wlroots)</label>
-      <label><input type="radio" name="q1" /> Xorg sin gestor de ventanas</label>
+      <strong>Pregunta 1:</strong> ¿Qué compositor prefiere SEB-Linux para abrir el examen junto con otras aplicaciones?
+      <label><input type="radio" name="q1" /> labwc</label>
+      <label><input type="radio" name="q1" /> Cage</label>
       <label><input type="radio" name="q1" /> Ninguno</label>
     </div>
 
@@ -58,9 +108,23 @@ class MockLmsHandler(BaseHTTPRequestHandler):
       </ul>
       <a class="btn ok" href="/">Volver al inicio del laboratorio</a>
       <a class="btn ok" href="/exam" target="_blank">Abrir ventana secundaria (multi-ventana)</a>
+      <a class="btn ok" href="/restart-exam">Reiniciar examen de prueba</a>
       <a class="btn warn" href="https://example.com">Probar URL externa (debe bloquearse)</a>
     </div>
   </div>
+  <script>
+    const httpKey = document.querySelector('#http-key').textContent;
+    const jsKey = window.SafeExamBrowser?.security?.configKey;
+    document.querySelector('#api-status').textContent = jsKey && jsKey === httpKey
+      ? 'La API JavaScript y la cabecera HTTP devolvieron el mismo hash.'
+      : 'La página no recibió un hash coincidente de la API JavaScript.';
+    Promise.allSettled([fetch('/allowed-resource'), fetch('/blocked-resource')]).then(([allowed, blocked]) => {{
+      const filtered = allowed.status === 'fulfilled' && allowed.value.ok && blocked.status === 'rejected';
+      document.querySelector('#filter-status').textContent = filtered
+        ? 'Filtro de subrecursos activo: el recurso permitido cargó y el bloqueado se canceló.'
+        : 'El filtro de subrecursos no está activo con la configuración actual.';
+    }});
+  </script>
 </body>
 </html>"""
         else:
@@ -85,13 +149,16 @@ class MockLmsHandler(BaseHTTPRequestHandler):
     <p>Conectado correctamente desde el navegador kiosco Linux.</p>
     <div class="meta">User-Agent: {ua}</div>
     <a class="btn" href="/exam">Iniciar Examen de Demostración</a>
+    <a class="btn" href="seb://127.0.0.1:{PORT}/session">Abrir configuración en SEB-Linux</a>
   </div>
 </body>
 </html>"""
 
-        encoded = body.encode("utf-8")
+        self.respond(body.encode("utf-8"), "text/html; charset=utf-8")
+
+    def respond(self, encoded, content_type):
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
